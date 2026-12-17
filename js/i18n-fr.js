@@ -76,7 +76,7 @@ export default {
   'run.auto': 'En direct', 'run.stdin': 'Entrée (stdin) pour input(), Scanner, cin…',
   'run.stdinPlaceholder': 'Tapez ce que votre programme lit avec input(), Scanner, cin… Une réponse par ligne.',
   'run.popout': 'Ouvrir l\'aperçu dans une fenêtre séparée (vous pouvez la placer sur un autre écran)',
-  'run.stop': 'Arrêter (Maj+F5)', 'run.again': 'Exécuter à nouveau (F5)', 'run.close': 'Fermer le panneau',
+  'run.stop': 'Arrêter (Maj+F5)', 'run.back': 'Revenir à la page précédente', 'run.pageMissing': 'Page "{file}" introuvable. Créez ce fichier ou vérifiez le lien.', 'run.cantShow': 'Impossible d\'afficher "{file}" dans l\'aperçu.', 'run.again': 'Exécuter à nouveau (F5)', 'run.close': 'Fermer le panneau',
   'run.noDoc': 'Aucun document actif à exécuter.', 'run.notRunnable': '{lang} ne s\'exécute pas ; Multipad ne fait que l\'éditer.',
   'run.seeTable': 'Menu Langage → "Quels langages peuvent s\'exécuter ?" affiche la liste complète.',
   'run.headPreview': 'Aperçu : {name}', 'run.headRun': '{name} · {where}', 'run.headCheck': 'Vérification de {name}',

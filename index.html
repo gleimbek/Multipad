@@ -183,6 +183,9 @@
         <div class="run-body">
           <div class="preview-wrap" id="previewWrap">
             <div class="browser-bar">
+              <button class="icon-btn small" id="runBack" hidden data-i18n-title="run.back" data-i18n-aria-label="run.back">
+                <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" /></svg>
+              </button>
               <button class="icon-btn small" id="runAgain" data-i18n-title="run.again" data-i18n-aria-label="run.again">
                 <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5" /></svg>
               </button>
@@ -194,7 +197,7 @@
                 <svg viewBox="0 0 24 24"><path d="M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6" /></svg>
               </button>
             </div>
-            <div class="frame-wrap"><iframe id="runFrame" sandbox="allow-scripts allow-modals allow-forms allow-popups" title="Preview"></iframe></div>
+            <div class="frame-wrap"><iframe id="runFrame" sandbox="allow-scripts allow-modals allow-forms allow-popups allow-popups-to-escape-sandbox" allow="autoplay; fullscreen" title="Preview"></iframe></div>
           </div>
           <div class="term-divider" id="termDivider"></div>
           <section class="term" id="term">
@@ -253,7 +256,7 @@
   <div id="modalLayer" hidden></div>
   <div id="toasts" aria-live="polite"></div>
   <input type="file" id="fileInput" multiple hidden>
-  <input type="file" id="imageInput" multiple accept="image/*" hidden>
+  <input type="file" id="imageInput" multiple accept="image/*,audio/*,video/*" hidden>
 
   <script type="module" src="js/app.js"></script>
 </body>

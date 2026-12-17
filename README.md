@@ -217,3 +217,12 @@ Notas:
 - En Mac el archivo tiene firma ad hoc, no de Apple. La primera vez hay que abrirlo desde Configuración del Sistema → Privacidad y seguridad → Abrir de todos modos.
 - El .apk de Android es una compilación de depuración: se instala permitiendo "fuentes desconocidas", pero no sirve para Google Play.
 - Al publicar cambios, sube también `version` en package.json además de `VERSION` en sw.js.
+
+## Modo aula
+
+1. El docente activa **Ajustes → Mostrar herramientas para docentes** y abre **Aula → Crear ejercicio**. Escribe las instrucciones y agrega código (Documentos del espacio) e imágenes, audio o video (Imágenes).
+2. Descarga el `.mpaula`, que lleva todo dentro, y lo comparte con sus alumnos.
+3. El alumno lo abre con **Archivo → Abrir** o arrastrándolo, trabaja y pulsa **Entregar**. Multipad descarga un `.zip` en su dispositivo, lo envía al servidor de entregas y vacía el editor.
+4. El docente abre **Aula → Revisar entregas**.
+
+El servidor de entregas es un proyecto de Supabase. Su configuración, incluida la contraseña docente, está en [SUPABASE-SETUP.md](SUPABASE-SETUP.md). Los cambios de cada versión están en [docs/versiones](docs/versiones).

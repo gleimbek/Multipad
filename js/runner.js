@@ -34,14 +34,16 @@ function referencesFile(html, name) {
   return new RegExp(`(href|src)\\s*=\\s*["'](?:[^"']*[\\\\/])?${escapeRe(name)}(?:[?#][^"']*)?["']`, 'i').test(html);
 }
 
+const NAV_JS = String.raw`(function(){var go=function(h){try{parent.postMessage({__multipad:1,nav:h},'*')}catch(e){}};var ext=function(h){return /^([a-z][a-z0-9+.-]*:)?\/\//i.test(h)||/^(mailto|tel|sms|data|blob|about|javascript):/i.test(h)};var web=function(h){return /^(https?:)?\/\//i.test(h)};var _open=window.open;window.__mpGo=function(u){u=String(u==null?'':u).trim();if(!u||u.charAt(0)==='#')return;if(web(u)){_open.call(window,u,'_blank','noopener');return}if(ext(u))return;go(u)};window.open=function(u){if(typeof u==='string'&&u.trim()&&!web(u.trim())&&!ext(u.trim())&&u.trim().charAt(0)!=='#'){go(u.trim());return null}return _open.apply(window,arguments)};try{history.back=function(){try{parent.postMessage({__multipad:1,back:1},'*')}catch(e){}};history.go=function(n){if(n<0){try{parent.postMessage({__multipad:1,back:1},'*')}catch(e){}}}}catch(e){}addEventListener('message',function(e){if(e.source!==window&&e.source!==parent&&e.data&&e.data.__multipad){try{parent.postMessage(e.data,'*')}catch(x){}}});var done=typeof WeakSet==='function'?new WeakSet():{has:function(){return false},add:function(){}};var onClick=function(e){if(e.defaultPrevented||done.has(e)||e.button>0||e.metaKey||e.ctrlKey||e.shiftKey)return;var a=e.target&&e.target.closest?e.target.closest('a[href],area[href]'):null;if(!a)return;var h=(a.getAttribute('href')||'').trim();if(!h||h.charAt(0)==='#'||/^javascript:/i.test(h)||a.hasAttribute('download'))return;done.add(e);if(ext(h)){if(web(h)){e.preventDefault();_open.call(window,h,'_blank','noopener')}return}e.preventDefault();go(h)};var onSubmit=function(e){var f=e.target;if(!f||e.defaultPrevented||done.has(e)||!f.getAttribute||/^dialog$/i.test(f.getAttribute('method')||''))return;var act=((e.submitter&&e.submitter.getAttribute('formaction'))||f.getAttribute('action')||'').trim();done.add(e);if(!act||act.charAt(0)==='#'){e.preventDefault();try{parent.postMessage({__multipad:1,reload:1},'*')}catch(x){}return}if(web(act)){f.target='_blank';return}if(!ext(act)){e.preventDefault();go(act)}};[['click',onClick],['submit',onSubmit]].forEach(function(p){addEventListener(p[0],function(e){['stopPropagation','stopImmediatePropagation'].forEach(function(k){var o=e[k];e[k]=function(){o.call(e);Promise.resolve().then(function(){p[1](e)})}})},true);addEventListener(p[0],p[1])})})();`;
+
 // Script que se inyecta en cada vista previa para mandar console.log y errores al panel.
 function consoleHook() {
   const err = t('run.line');
-  return `<script>(function(){var send=function(level,args){try{parent.postMessage({__multipad:1,level:level,args:Array.prototype.map.call(args,function(a){if(typeof a==='string')return a;if(a instanceof Error)return a.stack||String(a);try{var s=JSON.stringify(a,null,2);return s===undefined?String(a):s}catch(e){return String(a)}})},'*')}catch(e){}};['log','info','warn','error','debug','table'].forEach(function(l){var o=console[l]||console.log;console[l]=function(){send(l==='table'?'log':l,arguments);return o.apply(console,arguments)}});addEventListener('error',function(e){try{parent.postMessage({__multipad:1,level:'error',args:[e.message],line:e.lineno,col:e.colno},'*')}catch(x){}});addEventListener('unhandledrejection',function(e){var r=e.reason;send('error',['Promise: '+(r&&r.message||r)])});})();<\/script>`;
+  return `<script>(function(){var send=function(level,args){try{parent.postMessage({__multipad:1,level:level,args:Array.prototype.map.call(args,function(a){if(typeof a==='string')return a;if(a instanceof Error)return a.stack||String(a);try{var s=JSON.stringify(a,null,2);return s===undefined?String(a):s}catch(e){return String(a)}})},'*')}catch(e){}};['log','info','warn','error','debug','table'].forEach(function(l){var o=console[l]||console.log;console[l]=function(){send(l==='table'?'log':l,arguments);return o.apply(console,arguments)}});addEventListener('error',function(e){try{parent.postMessage({__multipad:1,level:'error',args:[e.message],line:e.lineno,col:e.colno},'*')}catch(x){}});addEventListener('unhandledrejection',function(e){var r=e.reason;send('error',['Promise: '+(r&&r.message||r)])});})();<\/script>` + '<script>' + NAV_JS + '</script>';
 }
 
-function injectHook(html) {
-  const hook = consoleHook();
+function injectHook(html, extra = '') {
+  const hook = consoleHook() + extra;
   const m = html.match(/^\s*<!doctype[^>]*>/i);
   return m ? m[0] + hook + html.slice(m[0].length) : hook + html;
 }
@@ -101,6 +103,7 @@ export function createRunner(api) {
   let abortRemote = null;
   let errors = 0;
   let SQL = null;
+  let cleared = false; // true después de reset(): lo que termine tarde ya no se dibuja
 
   const state = () => api.runState();
 
@@ -245,6 +248,7 @@ export function createRunner(api) {
 
   function log(level, text) {
     const line = el('div', { class: 'cl ' + level, text });
+    if (cleared) return line;
     out.append(line);
     if (level === 'error') {
       if (termHidden()) errors++;
@@ -267,6 +271,9 @@ export function createRunner(api) {
   window.addEventListener('message', (e) => {
     const m = e.data;
     if (!m || !m.__multipad || e.source !== frame.contentWindow) return;
+    if (m.nav != null) { navigate(m.nav); return; }
+    if (m.back) { goBack(); return; }
+    if (m.reload) { viewRestore?.(); return; }
     let text = m.args.join(' ');
     if (m.level === 'error' && m.line) {
       const where = markRuntimeLine(m.line, m.col, text);
@@ -301,17 +308,155 @@ export function createRunner(api) {
     const m = e.data;
     if (!m || m.wid !== api.wid) return;
     if (m.type === 'need' && lastRender) previewBc.postMessage({ type: 'render', wid: api.wid, ...lastRender });
+    if (m.type === 'nav') navigate(m.href);
+    if (m.type === 'back') goBack();
+    if (m.type === 'reload') viewRestore?.();
     if (m.type === 'console') log(m.level === 'log' || m.level === 'debug' ? 'out' : m.level, '⧉ ' + m.args.join(' '));
   });
 
+  /* ---------------- navegación entre páginas del proyecto ---------------- */
+
+  let pageCtx = null;     // { ref, folder } de la página que se ve ahora (para resolver rutas relativas)
+  let viewRestore = null; // vuelve a mostrar la vista actual
+  const navStack = [];    // vistas anteriores (botón Atrás)
+  const backBtn = $('#runBack');
+  const updateBack = () => { backBtn.hidden = !navStack.length; };
+  const resetNav = () => { navStack.length = 0; viewRestore = null; updateBack(); };
+
+  async function goView(restore) {
+    if (viewRestore) navStack.push(viewRestore);
+    viewRestore = restore;
+    updateBack();
+    try { await restore(); } catch (err) { log('error', err.message); }
+  }
+
+  async function goBack() {
+    const prev = navStack.pop();
+    updateBack();
+    if (!prev) return;
+    viewRestore = prev;
+    try { await prev(); } catch (err) { log('error', err.message); }
+  }
+  backBtn.addEventListener('click', () => goBack());
+
+  const MEDIA_KIND = { png: 'image', jpg: 'image', jpeg: 'image', jfif: 'image', gif: 'image', webp: 'image', svg: 'image', avif: 'image', bmp: 'image', ico: 'image',
+    mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', m4a: 'audio', aac: 'audio', flac: 'audio', opus: 'audio', mp4: 'video', m4v: 'video', webm: 'video', ogv: 'video', mov: 'video' };
+
+  const messagePage = (text, extra = '') => `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7fb;color:#333;font:15px system-ui,sans-serif}p{max-width:420px;padding:24px;text-align:center;line-height:1.5}</style></head><body><p>${escapeHtml(text)}${extra}</p></body></html>`;
+
+  function showMessage(name, text, extra = '') {
+    current = null;
+    lineMap = [];
+    header(t('run.headPreview', { name }));
+    log('warn', text);
+    render(injectHook(messagePage(text, extra)), name);
+  }
+
+  function showMedia(name, kind, url) {
+    current = null;
+    lineMap = [];
+    header(t('run.headPreview', { name }));
+    const tag = kind === 'image' ? `<img src="${url}" alt="">` : kind === 'audio' ? `<audio controls src="${url}"></audio>` : `<video controls src="${url}"></video>`;
+    render(injectHook(`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%}body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#f6f7fb;font:13px system-ui,sans-serif;color:#555}img,video{max-width:94%;max-height:84vh;box-shadow:0 4px 18px rgba(0,0,0,.18)}audio{width:min(420px,90%)}</style></head><body>${tag}<span>${escapeHtml(name)}</span></body></html>`), name);
+  }
+
+  function showText(name, text) {
+    current = null;
+    lineMap = [];
+    header(t('run.headPreview', { name }));
+    render(injectHook(`<!doctype html><html><head><meta charset="utf-8"></head><body><pre style="white-space:pre-wrap;word-break:break-word">${escapeHtml(text)}</pre></body></html>`), name);
+  }
+
+  // Página .html del proyecto a la que apunta una ruta: primero la de la misma carpeta del espacio, luego la carpeta abierta.
+  async function findPage(rel, ctx) {
+    const path = !rel || rel.endsWith('/') ? rel + 'index.html' : /\.html?$/i.test(rel) ? rel : rel + '.html';
+    const base = baseName(path);
+    const cands = (await api.allDocs()).filter((d) => d.lang === 'html' && d.name.toLowerCase() === base);
+    const near = cands.find((x) => (x.folder || '') === (ctx.folder || ''));
+    if (near && !ctx.ref?.dir) return near;
+    const file = await api.resolveFile(path, ctx.ref);
+    if (file && file.text != null) return { id: null, name: file.name, lang: 'html', text: file.text, folder: ctx.folder || '', dir: file.dir };
+    return near || cands[0] || null;
+  }
+
+  // Un enlace (menú, botón, location.href…) de la página que se está viendo: abre la otra página del proyecto,
+  // o la imagen / el sonido / el video, sin pedirlos a ningún servidor.
+  async function navigate(href) {
+    const target = String(href || '').trim();
+    if (!target) return;
+    const ctx = pageCtx || {};
+    const hash = target.includes('#') ? target.slice(target.indexOf('#') + 1) : '';
+    // "www.sitio.com" sin https:// no funciona en una página publicada: se explica y se ofrece el enlace correcto.
+    if (/^www\.[^\s/]+\.[a-z]{2,}/i.test(target)) {
+      const url = escapeHtml('https://' + target);
+      await goView(async () => showMessage(target, t('run.needsHttps', { url: target }), `<br><br><a href="${url}">${url}</a>`));
+      return;
+    }
+    let rel = target.split(/[?#]/)[0].replace(/\\/g, '/');
+    try { rel = decodeURIComponent(rel); } catch { /* se deja como está */ }
+    let base = baseName(rel);
+    if (!base) base = 'index.html';
+    let ext = base.includes('.') ? base.split('.').pop() : '';
+    if (!ext) { base += '.html'; ext = 'html'; rel = (rel.replace(/\/+$/, '') + (rel.endsWith('/') || !rel ? '/' : '')) ; }
+    const label = rel.replace(/^\.?\/+/, '') || base;
+
+    if (/^html?$/.test(ext)) {
+      const page = await findPage(rel, ctx);
+      if (page) {
+        await goView(async () => {
+          const fresh = page.id ? { ...page, ...(await api.getDoc(page.id)) } : page;
+          current = page.id ? { id: page.id, kind: 'web' } : null;
+          if (page.id) api.markErrors(page.id, []);
+          await runWeb(fresh, { hash });
+        });
+        return;
+      }
+      await goView(async () => showMessage(base, t('run.pageMissing', { file: label })));
+      return;
+    }
+
+    // Archivos de texto del proyecto (notas.txt, datos.json, style.css…): se ve su contenido, como en un navegador.
+    if (!MEDIA_KIND[ext]) {
+      const all = (await api.allDocs()).filter((x) => x.name.toLowerCase() === base);
+      const doc = all.find((x) => (x.folder || '') === (ctx.folder || '')) || all[0];
+      const text = doc ? doc.text : await api.resolveText(rel, ctx.ref);
+      if (text != null) { await goView(async () => showText(base, text)); return; }
+    }
+
+    const kind = MEDIA_KIND[ext];
+    if (!kind) { await goView(async () => showMessage(base, t('run.cantShow', { file: label }))); return; }
+    const data = await api.resolveAsset(rel, ctx.ref);
+    if (!data) { await goView(async () => showMessage(base, t('run.pageMissing', { file: label }))); return; }
+    await goView(async () => showMedia(base, kind, data));
+  }
+
   /* ---------------- vista previa ---------------- */
 
+  let renderSeq = 0;
   function render(html, title, tab = 'preview') {
+    if (cleared) return;
     lastRender = { html, title, dark: api.isDark() };
     sourceEl.textContent = title || '';
-    frame.srcdoc = html;
+    frame.srcdoc = html + `<!--${++renderSeq}-->`; // el comentario fuerza a recargar aunque el HTML sea igual
     previewBc.postMessage({ type: 'render', wid: api.wid, ...lastRender });
     if (tab) showTab(tab);
+  }
+
+  // Deja el panel como recién abierto: sin página, sin consola, sin historial, también en la ventana aparte.
+  function reset(closeWindow = false) {
+    stop();
+    cleared = true;
+    current = null;
+    lastRender = null;
+    pageCtx = null;
+    lineMap = [];
+    resetNav();
+    clearConsole();
+    stdinBox.value = '';
+    state().stdinText = '';
+    sourceEl.textContent = '';
+    frame.removeAttribute('srcdoc');
+    previewBc.postMessage({ type: closeWindow ? 'close' : 'clear', wid: api.wid });
   }
 
   async function replaceAsync(str, re, fn) {
@@ -320,6 +465,23 @@ export function createRunner(api) {
     const results = await Promise.all(jobs);
     let i = 0;
     return str.replace(re, () => results[i++]);
+  }
+
+  // Las rutas de un .css son relativas al .css; al meterlo en la página se pasan a relativas al HTML
+  // (css/style.css con ../img/a.png → img/a.png).
+  function rebaseCssUrls(css, cssHref) {
+    const dir = cssHref.split(/[?#]/)[0].replace(/\\/g, '/').split('/').slice(0, -1).filter((s) => s && s !== '.');
+    if (!dir.length || cssHref.startsWith('/')) return css;
+    return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (all, q, raw) => {
+      const url = raw.trim();
+      if (isExternal(url) || /^(\/|#|blob:|about:)/i.test(url)) return all;
+      const parts = [...dir];
+      for (const seg of url.split('/')) {
+        if (seg === '.' || !seg) continue;
+        if (seg === '..' && parts.length && parts[parts.length - 1] !== '..') parts.pop(); else parts.push(seg);
+      }
+      return `url(${q}${parts.join('/')}${q})`;
+    });
   }
 
   // Incluye en la vista previa los .css y .js enlazados: primero los abiertos en Multipad, luego los de la carpeta del HTML.
@@ -337,7 +499,7 @@ export function createRunner(api) {
       const doc = await lookup(m[1]);
       if (!doc) { missing.push(m[1]); return tag; }
       // data-href guarda la ruta original: las pruebas del modo aula la usan para que link[href] siga funcionando.
-      return `<style data-file="${escapeHtml(doc.name)}" data-href="${escapeHtml(m[1])}">\n${doc.text}\n</style>`;
+      return `<style data-file="${escapeHtml(doc.name)}" data-href="${escapeHtml(m[1])}">\n${rebaseCssUrls(doc.text, m[1])}\n</style>`;
     });
     html = await replaceAsync(html, /<script\b([^>]*?)\bsrc\s*=\s*["']([^"']+)["']([^>]*)>\s*<\/script>/gi, async (all, a, src, b) => {
       if (isExternal(src)) return all;
@@ -350,18 +512,23 @@ export function createRunner(api) {
     return html;
   }
 
+  // Trozos de código como "<img src='" + url + "'>" o `<img src=${url}>`: no son nombres de archivo.
+  const JS_PIECE = /["`]|\$\{|^\+|\+$/;
+
   // Cambia las rutas de imágenes (img, srcset, video, CSS url()) por los datos de la imagen.
   async function inlineImages(html, hostId, missing) {
     const cache = new Map();
     const resolve = (url) => {
-      if (!url || isExternal(url) || /^(#|blob:|about:|javascript:)/i.test(url)) return Promise.resolve(null);
+      if (!url || isExternal(url) || JS_PIECE.test(url) || /^(#|blob:|about:|javascript:)/i.test(url)) return Promise.resolve(null);
+      url = url.replace(/&amp;/g, '&');
       if (!cache.has(url)) cache.set(url, api.resolveAsset(url, hostId).then((r) => { if (!r) missing.add(url); return r; }));
       return cache.get(url);
     };
-    html = await replaceAsync(html, /<(img|source|video|audio|image|use|input|link)\b[^>]*>/gi, async (tag, name) => {
+    html = await replaceAsync(html, /<(img|source|video|audio|image|use|input|link|embed)\b(?:(?:"[^"]*"|'[^']*'|[^'">])*|[^>]*)>/gi, async (tag, name) => {
       if (name.toLowerCase() === 'link' && !/rel\s*=\s*["']?[^"']*icon/i.test(tag)) return tag;
-      tag = await replaceAsync(tag, /(\s(?:src|poster|href|xlink:href)\s*=\s*)(["'])([^"']*)\2/gi, async (all, pre, q, url) => {
-        const data = await resolve(url.trim());
+      tag = await replaceAsync(tag, /(\s(?:src|poster|href|xlink:href)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'`<>=]+))/gi, async (all, pre, dq, sq, bare) => {
+        const data = await resolve((dq ?? sq ?? bare).trim());
+        const q = dq != null ? '"' : sq != null ? "'" : ''; // sin comillas se queda sin comillas (<img src=foto.png>)
         return data ? `${pre}${q}${data}${q}` : all;
       });
       tag = await replaceAsync(tag, /(\ssrcset\s*=\s*)(["'])([^"']*)\2/gi, async (all, pre, q, list) => {
@@ -381,7 +548,83 @@ export function createRunner(api) {
     return html;
   }
 
-  async function runWeb(doc) {
+  // Cambia los nombres de imagen/audio/video escritos como texto dentro de los <script> (new Audio('a.mp3'), img.src='b.png')
+  // por los datos del archivo. Cada archivo se guarda una sola vez en window.__mpA.
+  async function inlineScriptAssets(html, hostRef) {
+    const MEDIA = /(['"])((?:[\w\-. %()\/]+)\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico|mp3|wav|ogg|oga|m4a|aac|flac|opus|mp4|webm|ogv|mov))(?:[?#][^'"]*)?\1/gi;
+    const list = [];
+    const index = new Map();
+    const out = await replaceAsync(html, /(<script\b(?![^>]*\ssrc\s*=)[^>]*>)([\s\S]*?)(<\/script>)/gi, async (all, open, code, close) => {
+      if (/\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|text\/template)/i.test(open)) return all;
+      const next = await replaceAsync(code, MEDIA, async (lit, q, url, offset, whole) => {
+        if (/^\s*:/.test(whole.slice(offset + lit.length)) && /[{,]\s*$/.test(whole.slice(0, offset))) return lit; // clave de objeto
+        if (!index.has(url)) {
+          const data = await api.resolveAsset(url, hostRef);
+          index.set(url, data ? list.push(data) - 1 : -1);
+        }
+        const i = index.get(url);
+        return i < 0 ? lit : `(window.__mpA[${i}])`;
+      });
+      return open + next + close;
+    });
+    return { html: out, list };
+  }
+
+  // location.href = 'x.html', location.assign('x.html'), window.location = '…' → pasan por el visor (el iframe no puede
+  // navegar por sí solo a otra página del proyecto). Solo toca el código de los <script> y los atributos onclick="…".
+  function rewriteNavCode(code, quote) {
+    const stop = quote ? `(?=;|\\n|\\r|\\}|${quote}|$|\\/\\/)` : '(?=;|\\n|\\r|\\}|$|\\/\\/)';
+    // Los textos entre comillas se toman enteros: el // de 'https://…' no es un comentario.
+    const strings = ["'[^'\\n]*'", '"[^"\\n]*"', '`[^`]*`'].filter((x) => x[0] !== quote).join('|');
+    const assign = new RegExp(`(?<![\\w$.])(?:(?:window|self|document)\\s*\\.\\s*)?location(?:\\s*\\.\\s*href)?\\s*=(?!=)\\s*((?:${strings}|[^;\\n\\r}'"\`])+?)\\s*${stop}`, 'g');
+    const call = /(?<![\w$.])(?:(?:window|self|document)\s*\.\s*)?location\s*\.\s*(?:assign|replace)\s*\(/g;
+    return code.replace(assign, (all, expr) => `__mpGo(${expr})`).replace(call, '__mpGo(');
+  }
+
+  function rewriteNavigation(html) {
+    html = html.replace(/(<script\b(?![^>]*\ssrc\s*=)[^>]*>)([\s\S]*?)(<\/script>)/gi, (all, open, code, close) =>
+      (/\btype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap|text\/template)/i.test(open) ? all : open + rewriteNavCode(code, '') + close));
+    return html.replace(/(\bon[a-z]+\s*=\s*)"([^"]*\blocation[^"]*)"/gi, (all, pre, code) => `${pre}"${rewriteNavCode(code, '"')}"`)
+      .replace(/(\bon[a-z]+\s*=\s*)'([^']*\blocation[^']*)'/gi, (all, pre, code) => `${pre}'${rewriteNavCode(code, "'")}'`);
+  }
+
+  // Arma la página con sus .css, .js, imágenes y los <iframe> que muestran otra página del proyecto.
+  async function compose(host, hostRef, hostFolder, all, depth) {
+    const byName = new Map(all.map((x) => [x.name.toLowerCase(), x]));
+    // Si hay archivos con el mismo nombre en varias carpetas, gana el de la carpeta del HTML.
+    for (const x of all) if ((x.folder || '') === hostFolder) byName.set(x.name.toLowerCase(), x);
+    const missing = [];
+    const missingImages = new Set();
+    const scripts = [];
+    let html = await inlineAssets(host.text, byName, missing, hostRef, scripts);
+    html = await inlineImages(html, hostRef, missingImages);
+    const sa = await inlineScriptAssets(html, hostRef);
+    html = rewriteNavigation(sa.html);
+    const extra = sa.list.length ? '<script>window.__mpA=' + JSON.stringify(sa.list).replace(/</g, '\\u003c') + ';</script>' : '';
+    if (depth < 3) {
+      html = await replaceAsync(html, /<iframe\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi, async (tag) => {
+        const m = tag.match(/\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`<>=]+))/i);
+        const url = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+        if (!url || isExternal(url) || JS_PIECE.test(url) || /\ssrcdoc\s*=/i.test(tag) || /^(#|about:|blob:|javascript:)/i.test(url)) return tag;
+        const rel = url.split(/[?#]/)[0];
+        const page = /\.html?$|\/$|^[^.]*$/i.test(rel) ? await findPage(rel, { ref: hostRef, folder: hostFolder }) : null;
+        if (!page) {
+          const data = await api.resolveAsset(url, hostRef);
+          if (!data) { missing.push(url); return tag; }
+          return tag.replace(m[0], ` src="${data}"`);
+        }
+        const inner = await compose(page, page.dir ? { dir: page.dir } : page.id, page.folder || '', all, depth + 1);
+        missing.push(...inner.missing);
+        for (const f of inner.missingImages) missingImages.add(f);
+        // Todo en una línea y sin comillas ni barras sueltas: no mueve los números de línea y sirve también dentro de un <script>.
+        const doc = injectHook(inner.html, inner.extra).replace(/[&"'<>\n\r\\`$]/g, (c) => `&#${c.charCodeAt(0)};`);
+        return tag.replace(m[0], () => ` srcdoc="${doc}"`);
+      });
+    }
+    return { html, extra, missing, missingImages, scripts };
+  }
+
+  async function runWeb(doc, { hash = '' } = {}) {
     const all = await api.allDocs();
     let host = doc;
     let note = '';
@@ -401,20 +644,15 @@ export function createRunner(api) {
 <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table></body></html>`), doc.name);
       return;
     }
-    // Si hay archivos con el mismo nombre en varias carpetas, gana el de la carpeta del HTML.
-    const hostFolder = all.find((x) => x.id === host.id)?.folder || '';
-    const byName = new Map(all.map((x) => [x.name.toLowerCase(), x]));
-    for (const x of all) if ((x.folder || '') === hostFolder) byName.set(x.name.toLowerCase(), x);
-    const missing = [];
-    const missingImages = new Set();
-    const scripts = [];
-    let html = await inlineAssets(host.text, byName, missing, host.id, scripts);
-    html = await inlineImages(html, host.id, missingImages);
+    const hostFolder = (host.id ? all.find((x) => x.id === host.id)?.folder : host.folder) || '';
+    const hostRef = host.dir ? { dir: host.dir } : host.id;
+    pageCtx = { ref: hostRef, folder: hostFolder };
+    const { html, extra, missing, missingImages, scripts } = await compose(host, hostRef, hostFolder, all, 0);
     header(t('run.headPreview', { name: host.name }));
     if (note) log('info', note);
     for (const f of missing) log('warn', t('run.missing', { file: f }));
     for (const f of missingImages) log('warn', t('run.imgMissing', { file: f }));
-    const finalHtml = injectHook(html);
+    const finalHtml = injectHook(html, extra + (hash ? goToHash(hash) : ''));
     // Las líneas del HTML propio coinciden con las del archivo, porque el script de consola se inserta sin saltos de línea.
     buildLineMap(finalHtml, scripts);
     if (host.id) {
@@ -424,6 +662,9 @@ export function createRunner(api) {
     }
     render(finalHtml, host.name);
   }
+
+  // otra.html#contacto: al cargar, baja hasta esa sección.
+  const goToHash = (hash) => `<script>addEventListener('load',function(){var h=${JSON.stringify(hash).replace(/</g, '\\u003c')},d=h;try{d=decodeURIComponent(h)}catch(e){}var el=document.getElementById(h)||document.getElementById(d)||document.getElementsByName(d)[0];if(el)el.scrollIntoView()});</script>`;
 
   async function runMarkdown(doc) {
     const { renderMarkdown } = await import('../vendor/markdown.js');
@@ -685,9 +926,10 @@ export function createRunner(api) {
     if (abortRemote) abortRemote.abort();
   }
 
-  async function run(target) {
+  async function run(target, opts = {}) {
     const doc = target || api.activeDoc();
     if (!doc) { api.toast(t('run.noDoc')); return; }
+    cleared = false;
     let kind = runKind(doc.lang, doc.name);
     open();
     sourceEl.textContent = doc.name;
@@ -707,6 +949,10 @@ export function createRunner(api) {
       if (all.some((x) => x.lang === 'html' && referencesFile(x.text, name))) kind = 'web';
     }
     current = { id: doc.id, kind };
+    if (!opts.keepNav) resetNav();
+    if (!opts.keepNav) api.onUserRun(); // lo pidió la persona, no la actualización automática
+    viewRestore = kind === 'web' ? async () => { const fresh = (doc.id && (await api.getDoc(doc.id))) || doc; await run(fresh, { keepNav: true }); } : null;
+    updateBack();
     api.markErrors(doc.id, []);
     stdinBox.value = state().stdinText || stdinBox.value;
     try {
@@ -726,9 +972,9 @@ export function createRunner(api) {
 
   // Auto-actualizar: cuando cambia el documento en vista previa (o una hoja de estilos / script que use).
   const autoRerun = debounce(async () => {
-    if (!current) return;
+    if (!current || !current.id) return;
     const doc = await api.getDoc(current.id);
-    if (doc) run(doc);
+    if (doc && current) run(doc, { keepNav: true });
   }, 600);
 
   function onDocChanged(docId, lang) {
@@ -747,8 +993,10 @@ export function createRunner(api) {
 
   // Muestra una imagen sola en la vista previa (al tocarla en el panel lateral o al abrirla).
   async function showImage(asset) {
+    cleared = false;
     open();
     current = null;
+    resetNav();
     lineMap = [];
     header(t('img.headView', { name: asset.name }));
     const url = await api.assetDataUrl(asset);
@@ -756,7 +1004,7 @@ export function createRunner(api) {
     render(`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;font:13px system-ui,sans-serif}
 body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:#fff repeating-conic-gradient(#eef1f6 0 25%,#fff 0 50%) 0 0/20px 20px}
 img{max-width:94%;max-height:84vh;box-shadow:0 4px 18px rgba(0,0,0,.18)}p{margin:0;padding:4px 10px;border-radius:6px;background:rgba(255,255,255,.9);color:#333}</style></head>
-<body><img src="${url}" alt="" onload="document.getElementById('d').textContent=this.naturalWidth+' × '+this.naturalHeight+' px · ${size}'"><p><b>${escapeHtml(asset.name)}</b> · <span id="d">${size}</span></p></body></html>`, asset.name);
+<body>${/^audio\//.test(asset.type || '') ? `<audio controls src="${url}"></audio>` : /^video\//.test(asset.type || '') ? `<video controls src="${url}" style="max-width:94%;max-height:76vh"></video>` : `<img src="${url}" alt="" onload="document.getElementById('d').textContent=this.naturalWidth+' × '+this.naturalHeight+' px · ${size}'">`}<p><b>${escapeHtml(asset.name)}</b> · <span id="d">${size}</span></p></body></html>`, asset.name);
   }
 
   function onAssetsChanged() {
@@ -777,5 +1025,5 @@ img{max-width:94%;max-height:84vh;box-shadow:0 4px 18px rgba(0,0,0,.18)}p{margin
     return { html: injectHook(html), missing: [...missing, ...missingImages] };
   }
 
-  return { run, stop, toggle, buildPage, open, close, popout, onDocChanged, onAssetsChanged, showImage, layout: layoutPanel, rethemeIfNeeded, isOpen: () => !!state().open };
+  return { run, stop, reset, toggle, buildPage, open, close, popout, onDocChanged, onAssetsChanged, showImage, layout: layoutPanel, rethemeIfNeeded, isOpen: () => !!state().open };
 }

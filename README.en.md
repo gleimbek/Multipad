@@ -53,3 +53,12 @@ Open `https://gleimbek.github.io/multipad/`, then:
 - Windows / Mac / Linux (Chrome or Edge): install icon in the address bar, or File → Install Multipad.
 - Android (Chrome): ⋮ menu → Install app.
 - iPhone / iPad (Safari): Share → Add to Home Screen.
+
+## Classroom mode
+
+1. The teacher turns on **Settings → Show teacher tools** and opens **Classroom → Create exercise**. They write the instructions and add code (Workspace documents) and images, audio or video (Images).
+2. They download the `.mpaula` file, which contains everything, and share it with their students.
+3. The student opens it with **File → Open** or by dropping it on the editor, works, and presses **Submit**. Multipad downloads a `.zip` to their device, sends it to the submission server and clears the editor.
+4. The teacher opens **Classroom → Review submissions**.
+
+The submission server is a Supabase project. Its setup, including the teacher password, is in [SUPABASE-SETUP.md](SUPABASE-SETUP.md).
