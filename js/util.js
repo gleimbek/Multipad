@@ -55,9 +55,9 @@ function bindBackdrop(done) {
   $('#modalLayer').onclick = (e) => { if (e.target.id === 'modalLayer') done(); };
 }
 
-export function promptModal({ title, text, value = '', placeholder = '', okLabel }) {
+export function promptModal({ title, text, value = '', placeholder = '', okLabel, inputType = 'text' }) {
   return new Promise((resolve) => {
-    const input = el('input', { type: 'text', value, placeholder, autocomplete: 'off', spellcheck: 'false' });
+    const input = el('input', { type: inputType, value, placeholder, autocomplete: 'off', spellcheck: 'false' });
     let close;
     const done = (v) => { close(); resolve(v); };
     const box = el('form', { class: 'modal', onsubmit: (e) => { e.preventDefault(); done(input.value.trim() || null); } },
@@ -145,7 +145,7 @@ export function infoModal(title, ...content) {
 }
 
 // ZIP sin compresión (método "store"): suficiente para empaquetar archivos de texto.
-// files: [{ path, text }] o [{ path: 'carpeta/', dir: true }]
+// files: [{ path, text }], [{ path, bytes }] o [{ path: 'carpeta/', dir: true }]
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -162,6 +162,11 @@ function crc32(bytes) {
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
 
+// Imágenes, audio y video: se guardan en la sección Imágenes. El .svg es texto y el .ts es código
+// (aunque el sistema lo anuncie como video), así que quedan fuera.
+export const MEDIA_RE = /\.(png|jpe?g|jfif|gif|webp|avif|bmp|ico|mp3|wav|ogg|oga|m4a|aac|flac|opus|mp4|m4v|webm|ogv|mov)$/i;
+export const isMediaFile = (f) => MEDIA_RE.test(f.name) || (/^(image|audio|video)\//.test(f.type || '') && !/\.(svg|m?ts|tsx)$/i.test(f.name) && f.type !== 'image/svg+xml');
+
 export function makeZip(files) {
   const enc = new TextEncoder();
   const now = new Date();
@@ -172,7 +177,7 @@ export function makeZip(files) {
   let offset = 0;
   for (const f of files) {
     const name = enc.encode(f.path);
-    const data = f.dir ? new Uint8Array(0) : enc.encode(f.text);
+    const data = f.dir ? new Uint8Array(0) : f.bytes || enc.encode(f.text);
     const crc = crc32(data);
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);

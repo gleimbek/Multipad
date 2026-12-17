@@ -1,6 +1,6 @@
 // Service worker: guarda la app en caché para que abra sin conexión.
 // Cambia VERSION cada vez que publiques cambios; así cada dispositivo descarga la versión nueva.
-const VERSION = 'multipad-v1.7.1';
+const VERSION = 'multipad-v1.9.1';
 
 const ASSETS = [
   './',
@@ -16,6 +16,7 @@ const ASSETS = [
   './js/i18n-aula.js',
   './js/aula.js',
   './js/aula-gen.js',
+  './js/aula-cloud.js',
   './js/util.js',
   './js/runner.js',
   './js/lint.js',

@@ -261,7 +261,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .doc-item.folder .fold-ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
 .doc-item.folder .count { color: var(--text-dim); font-weight: 400; font-size: 11px; }
 .doc-item.drop { background: color-mix(in srgb, var(--accent) 18%, transparent); outline: 1px dashed var(--accent); }
-.doc-item .dirty-mark { color: var(--dirty); }
+.doc-item .dirty-mark, .img-item .dirty-mark { color: var(--dirty); }
 
 /* Insignias de tipo de archivo */
 .fi {
@@ -901,7 +901,13 @@ table.res th, table.info-table th { background: var(--bg-3); font-weight: 600; }
 
 /* 1.7: barra de formato de las instrucciones */
 .aula-fmt { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; padding: 4px; border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0; background: var(--bg-2); }
-.aula-fmt + textarea { border-top-left-radius: 0; border-top-right-radius: 0; }
+.aula-fmt + textarea, .aula-fmt + .aula-instr-editor { border-top-left-radius: 0; border-top-right-radius: 0; }
+.aula-instr-editor { min-height: 190px; max-height: 420px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-editor); color: var(--text); font: 14px/1.6 var(--ui); outline: none; }
+.aula-instr-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.aula-instr-editor:empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; }
+.aula-instr-editor ul, .aula-instr-editor ol { padding-left: 26px; }
+.aula-instr-editor pre { padding: 9px; border-radius: 6px; background: var(--bg-2); overflow: auto; }
+.aula-fmt-size { height: 28px; max-width: 112px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: 12px var(--ui); }
 .aula-fmt-btn { min-width: 30px; height: 28px; padding: 0 7px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--text); font: 13px var(--ui); cursor: pointer; display: inline-grid; place-items: center; }
 .aula-fmt-btn:hover, .aula-fmt-btn:focus-visible { background: var(--accent-soft); border-color: var(--line); }
 .aula-fmt-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
@@ -933,3 +939,20 @@ table.res th, table.info-table th { background: var(--bg-3); font-weight: 600; }
 .aula-cmp tr.add td.r, .aula-cmp tr.chg td.r { background: rgba(34, 165, 90, .16); }
 .aula-cmp tr.chg mark { background: rgba(255, 194, 58, .55); color: inherit; border-radius: 2px; }
 .aula-cmp tr.gap td { text-align: center; color: var(--text-dim); font: italic 12px var(--ui); padding: 3px; background: var(--bg-2); }
+
+.aula-no-files { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-2); }
+.aula-file-selection[hidden] { display: none !important; }
+
+/* MAS Lite: ajustes de examen obligatorios en Crear ejercicio */
+.mas-exam-section { border: 1px solid var(--line, rgba(127,127,127,.28)); border-radius: 12px; padding: 14px; }
+.mas-fixed-setting { display:flex; align-items:flex-start; gap:12px; padding:10px 0; }
+.mas-lock { display:inline-flex; width:26px; min-width:26px; height:26px; align-items:center; justify-content:center; border-radius:8px; background:rgba(22,163,74,.12); color:var(--success, #16a34a); font-weight:700; }
+
+.img-item .img-media { width: 28px; height: 28px; flex: none; display: grid; place-items: center; border-radius: 4px; background: var(--bg-3); font-size: 14px; }
+
+/* Crear ejercicio: archivos de código y multimedia */
+.aula-attach { border: 2px dashed transparent; border-radius: 10px; margin: 0 -4px; padding: 2px; }
+.aula-attach.over { border-color: var(--accent); background: var(--accent-soft); }
+.aula-attach-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0 6px; font-size: 13px; }
+.aula-file img, .aula-file .img-media { width: 28px; height: 28px; flex: none; object-fit: cover; border-radius: 4px; background: #fff; }
+.aula-file .img-media { display: grid; place-items: center; background: var(--bg-3); font-size: 14px; }

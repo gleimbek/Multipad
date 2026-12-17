@@ -3,7 +3,7 @@ import * as CM from '../vendor/codemirror.js';
 import { db } from './db.js';
 import { LANGS, langById, langExtension, detectLang } from './langs.js';
 import { t, getLang, setLang, applyI18n, detectBrowserLang, UI_LANGS } from './i18n.js';
-import { $, el, icon, uid, debounce, toast, openModal, promptModal, confirmModal, pickModal, infoModal, makeZip } from './util.js';
+import { $, el, icon, uid, debounce, toast, openModal, promptModal, confirmModal, pickModal, infoModal, makeZip, MEDIA_RE, isMediaFile } from './util.js';
 import { createRunner, runKind } from './runner.js';
 import * as aula from './aula.js';
 import { lintFor, LINTED } from './lint.js';
@@ -275,7 +275,9 @@ function isOpenAnywhere(docId) {
 let layout = null;
 let runner = null;
 const layoutKey = () => 'multipad:layout:' + WID;
+let wiping = false; // true mientras se vacía el editor: nada se vuelve a guardar
 const saveLayout = debounce(() => {
+  if (wiping) return;
   layout.saved = Date.now();
   localStorage.setItem(layoutKey(), JSON.stringify(layout));
   bc.postMessage({ type: 'layout', from: WID });
@@ -321,6 +323,7 @@ async function loadDoc(id) {
 async function persist(d) {
   clearTimeout(d.saveTimer);
   d.saveTimer = null;
+  if (wiping) return;
   d.rec.content = getText(d);
   d.rec.updated = Date.now();
   try {
@@ -378,6 +381,7 @@ async function createDoc({ name, content = '', savedContent = '', handle = null,
     updated: Date.now(),
   };
   await db.putDoc(rec);
+  if (folder && folder === aula.newDocFolder()) aula.registerExerciseDoc(rec.id, rec.name);
   bc.postMessage({ type: 'docs-changed', from: WID });
   return rec;
 }
@@ -1051,13 +1055,15 @@ async function findDocByHandle(handle) {
 
 async function openFileObject(file, handle, paneId, dir = null) {
   if (/\.mpaula$/i.test(file.name)) { await aula.openExerciseFile(file); return; }
-  if (aula.filesLocked()) return;
-  if (isImageFile(file)) {
-    // Las imágenes no se abren como texto: se guardan en el espacio de trabajo y se ven en la vista previa.
-    const asset = dir ? { name: file.name, blob: file, size: file.size } : await addImage(file);
+  if (isMediaFile(file)) {
+    // Las imágenes no se abren como texto: se guardan en la sección Imágenes y se ven en la vista previa.
+    // Las de una carpeta abierta también se guardan ahí, para que las encuentre cualquier página del espacio.
+    const tooBig = file.size > mediaLimit(file);
+    const asset = dir && tooBig ? { name: file.name, type: file.type || imageType(file.name), blob: file, size: file.size } : await addImage(file);
     if (asset) runner.showImage(asset);
     return;
   }
+  if (aula.filesLocked()) return;
   if (file.size > 8 * 1024 * 1024) {
     const ok = await confirmModal({ title: t('file.bigTitle'), text: t('file.bigText', { name: file.name, mb: (file.size / 1048576).toFixed(1) }), buttons: [t('ui.cancel'), t('file.openAnyway')] });
     if (!ok) return;
@@ -1067,13 +1073,13 @@ async function openFileObject(file, handle, paneId, dir = null) {
     toast(t('file.binary', { name: file.name }));
     return;
   }
-  const rec = await createDoc({ name: file.name, content: text, savedContent: text, handle, dir });
+  const rec = await createDoc({ name: file.name, content: text, savedContent: text, handle, dir, folder: dir ? '' : aula.newDocFolder() });
   await openDocInPane(rec.id, paneId || focusedPane().id);
 }
 
 // dir: {folderId, path: [...]} cuando el archivo viene de una carpeta abierta (para encontrar sus imágenes).
 async function openHandle(handle, paneId, dir = null) {
-  if (IMAGE_RE.test(handle.name)) {
+  if (MEDIA_RE.test(handle.name)) {
     if (!(await verifyPermission(handle, false))) return;
     await openFileObject(await handle.getFile(), handle, paneId, dir);
     return;
@@ -1245,8 +1251,8 @@ async function saveAll() {
 }
 
 async function newDoc(paneId, lang) {
-  if (aula.filesLocked()) return;
-  const rec = await createDoc({ name: await nextUntitledName(), lang });
+  if (aula.filesLocked('create')) return;
+  const rec = await createDoc({ name: await nextUntitledName(), lang, folder: aula.newDocFolder() });
   await openDocInPane(rec.id, paneId || focusedPane().id);
 }
 
@@ -1266,8 +1272,10 @@ async function renameDoc(d) {
       toast(t('doc.renameTabOnly'));
     }
   }
-  const oldDetected = detectLang(d.rec.name);
+  const oldName = d.rec.name;
+  const oldDetected = detectLang(oldName);
   d.rec.name = name;
+  aula.renameExerciseDoc(d.rec.id, oldName, name);
   if (d.rec.lang === oldDetected) setDocLang(d, detectLang(name), false);
   await persist(d);
   broadcastMeta(d, ['name', 'lang']);
@@ -1393,10 +1401,19 @@ async function renderDir(dirHandle, container, depth, key, folderId, path) {
 
 /* ------------------------------------------------------------------ imágenes */
 
+const MB = 1024 * 1024;
+// Audio y video admiten más peso que las imágenes.
+const mediaLimit = (f) => (/^(audio|video)\//.test(f.type || imageType(f.name)) ? 30 : 15) * MB;
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
-const isImageFile = (f) => IMAGE_RE.test(f.name) || (f.type?.startsWith('image/') && f.type !== 'image/svg+xml');
-const imageType = (name) => ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon' }[name.split('.').pop().toLowerCase()] || 'application/octet-stream');
+const imageType = (name) => ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml',
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', opus: 'audio/ogg', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg', mov: 'video/quicktime' }[name.split('.').pop().toLowerCase()] || 'application/octet-stream');
 const dataUrlCache = new Map();
+// Un .svg es texto editable, así que se guarda como documento, pero se muestra en la sección Imágenes.
+const isSvgDoc = (r) => /\.svg$/i.test(r.name);
+const svgDataUrl = (text) => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(text).replace(/['()]/g, (c) => '%' + c.charCodeAt(0).toString(16));
+// macOS escribe "ñ" o "é" en los nombres de archivo como dos caracteres: se comparan en la misma forma.
+const normName = (s) => s.normalize('NFC').toLowerCase();
+const sameName = (a, b) => normName(a) === normName(b);
 
 function blobToDataUrl(blob, key) {
   if (key && dataUrlCache.has(key)) return Promise.resolve(dataUrlCache.get(key));
@@ -1408,13 +1425,14 @@ function blobToDataUrl(blob, key) {
   });
 }
 
-async function addImage(file, { quiet = false } = {}) {
-  if (file.size > 15 * 1024 * 1024) {
-    toast(t('img.tooBig', { name: file.name, mb: (file.size / 1048576).toFixed(1) }));
+// folder: carpeta del ejercicio o de la entrega a la que pertenece ('' = general).
+async function addImage(file, { quiet = false, folder = aula.newDocFolder(), given = false } = {}) {
+  if (file.size > mediaLimit(file)) {
+    toast(t('img.tooBig', { name: file.name, mb: (file.size / 1048576).toFixed(1), max: mediaLimit(file) / MB }));
     return null;
   }
   const all = await db.allAssets();
-  const same = all.find((a) => a.name.toLowerCase() === file.name.toLowerCase());
+  const same = all.find((a) => (a.folder || '') === folder && sameName(a.name, file.name));
   const asset = {
     id: same?.id || 'a' + uid(),
     name: file.name,
@@ -1422,6 +1440,8 @@ async function addImage(file, { quiet = false } = {}) {
     blob: new Blob([file], { type: file.type || imageType(file.name) }),
     size: file.size,
     updated: Date.now(),
+    folder,
+    given,
   };
   await db.putAsset(asset);
   bc.postMessage({ type: 'assets-changed', from: WID });
@@ -1437,10 +1457,12 @@ const thumbUrls = new Map();
 const refreshImages = debounce(async () => {
   if ($('#sidebar').hidden) return;
   const list = $('#imgList');
-  const all = (await db.allAssets()).sort((a, b) => a.name.localeCompare(b.name));
+  const svgs = (await db.allDocs()).filter((r) => isSvgDoc(r) && !aula.hiddenInList(r)).map((r) => ({ name: r.name, svg: r }));
+  const all = [...(await db.allAssets()).filter((a) => !aula.hiddenAsset(a)), ...svgs].sort((a, b) => a.name.localeCompare(b.name));
   list.textContent = '';
   if (!all.length) { list.append(el('div', { class: 'tree-empty', text: t('img.none') })); return; }
   for (const a of all) {
+    if (a.svg) { list.append(svgRow(a.svg)); continue; }
     const key = a.id + ':' + a.updated;
     if (!thumbUrls.has(key)) thumbUrls.set(key, URL.createObjectURL(a.blob));
     const del = el('button', { class: 'del', title: t('img.remove'), 'aria-label': t('img.remove') }, '×');
@@ -1454,8 +1476,8 @@ const refreshImages = debounce(async () => {
       refreshImages();
       runner?.onAssetsChanged();
     });
-    const item = el('div', { class: 'img-item', title: a.name, draggable: 'true' },
-      el('img', { src: thumbUrls.get(key), alt: '' }),
+    const item = el('div', { class: 'img-item', title: (a.folder ? a.folder + '/' : '') + a.name, draggable: 'true' },
+      /^(audio|video)\//.test(a.type || '') ? el('span', { class: 'img-media', text: /^audio/.test(a.type) ? '\u266B' : '\u25B6' }) : el('img', { src: thumbUrls.get(key), alt: '' }),
       el('span', { class: 'name', text: a.name }),
       el('span', { class: 'size', text: formatSize(a.size) }),
       del);
@@ -1465,6 +1487,27 @@ const refreshImages = debounce(async () => {
     list.append(item);
   }
 }, 150);
+
+// Fila de un documento .svg: al tocarla se ve la imagen y se abre su código para editarlo.
+function svgRow(r) {
+  const live = docs.get(r.id);
+  const text = live ? getText(live) : r.content;
+  const dirty = text !== (r.savedContent ?? '');
+  const item = el('div', { class: 'img-item', title: (r.folder ? r.folder + '/' : '') + r.name, draggable: 'true' },
+    el('img', { src: svgDataUrl(text), alt: '' }),
+    el('span', { class: 'name' }, dirty ? el('span', { class: 'dirty-mark', text: '● ' }) : null, r.name),
+    el('span', { class: 'size', text: formatSize(text.length) }),
+    rowButton('del', t('docs.remove'), '×', () => deleteFromWorkspace(r.id, r.name, dirty)));
+  item.addEventListener('click', async () => {
+    await showDoc(r.id);
+    const doc = await docTextById(r.id);
+    if (doc) runner.run({ ...doc, lang: 'xml' });
+    if (window.innerWidth < 700) toggleSidebar(false);
+  });
+  item.addEventListener('contextmenu', (e) => { e.preventDefault(); docMenu(r, dirty, { x: e.clientX, y: e.clientY }); });
+  item.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', r.name));
+  return item;
+}
 
 async function addImagesFromPicker() {
   $('#imageInput').click();
@@ -1477,6 +1520,14 @@ $('#imageInput').addEventListener('change', async (e) => {
   e.target.value = '';
 });
 $('#btnAddImages').addEventListener('click', () => addImagesFromPicker());
+
+// Archivos del equipo soltados en el panel lateral: igual que soltarlos en el editor.
+$('#sidebar').addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+$('#sidebar').addEventListener('drop', (e) => {
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  handleDrop(e, focusedPane().id, null);
+});
 
 // Busca un archivo relativo a la carpeta del documento (img/foto.png, ../assets/logo.svg, /css/a.css).
 async function fileInFolder(rel, hostRec) {
@@ -1494,31 +1545,53 @@ async function fileInFolder(rel, hostRec) {
     let dir = folder.handle;
     for (const seg of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(seg);
     const fh = await dir.getFileHandle(parts[parts.length - 1]);
-    return { file: await fh.getFile(), key: folder.id + ':' + parts.join('/') };
+    let file = await fh.getFile();
+    if (!file.type && imageType(file.name) !== 'application/octet-stream') file = new File([file], file.name, { type: imageType(file.name), lastModified: file.lastModified });
+    return { file, key: folder.id + ':' + parts.join('/'), dir: { folderId: folder.id, path: parts.slice(0, -1) } };
   } catch {
     return null;
   }
 }
 
-async function hostRecord(hostId) {
-  return hostId ? (docs.get(hostId)?.rec || await db.getDoc(hostId)) : null;
+// host puede ser el id de un documento o un objeto { dir } (página enlazada que vive en una carpeta abierta).
+async function hostRecord(host) {
+  if (host && typeof host === 'object') return host;
+  return host ? (docs.get(host)?.rec || await db.getDoc(host)) : null;
 }
 
 // Devuelve un data: URL para una imagen (u otro recurso) que pide la vista previa.
 async function resolveAsset(url, hostId) {
   let rel;
   try { rel = decodeURIComponent(url.split(/[?#]/)[0]); } catch { rel = url.split(/[?#]/)[0]; }
+  rel = rel.replace(/\\/g, '/'); // img\foto.png, como lo escribe Windows
   const host = await hostRecord(hostId);
   const inFolder = await fileInFolder(rel, host);
   if (inFolder) return blobToDataUrl(inFolder.file, inFolder.key + ':' + inFolder.file.lastModified + ':' + inFolder.file.size);
-  const base = rel.split('/').pop().toLowerCase();
-  const asset = (await db.allAssets()).find((a) => a.name.toLowerCase() === base);
+  const base = normName(rel.split('/').pop());
+  if (!base) return null;
+  // Con varios .svg del mismo nombre gana el que está en la carpeta de la página.
+  const svgs = base.endsWith('.svg') ? (await allDocTexts()).filter((x) => normName(x.name) === base && !aula.hiddenInList(x)) : [];
+  const near = svgs.find((x) => x.folder === (host?.folder || ''));
+  if (near) return svgDataUrl(near.text);
+  const assets = (await db.allAssets()).filter((a) => normName(a.name) === base && !aula.hiddenAsset(a));
+  const asset = assets.find((a) => (a.folder || '') === (host?.folder || '')) || assets.find((a) => !a.folder) || assets[0];
   if (asset) return blobToDataUrl(asset.blob, asset.id + ':' + asset.updated);
-  if (base.endsWith('.svg')) {
-    const svg = (await allDocTexts()).find((x) => x.name.toLowerCase() === base);
-    if (svg) return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg.text);
-  }
-  return null;
+  return svgs.length ? svgDataUrl(svgs[0].text) : null;
+}
+
+// Archivo de la carpeta abierta (página HTML o recurso) al que apunta un enlace de la vista previa.
+async function resolveFile(url, host) {
+  let rel;
+  try { rel = decodeURIComponent(url.split(/[?#]/)[0]); } catch { rel = url.split(/[?#]/)[0]; }
+  const found = await fileInFolder(rel, await hostRecord(host));
+  if (!found) return null;
+  const isText = /\.(html?|svg|css|js|txt|json|md)$/i.test(found.file.name);
+  return {
+    name: found.file.name,
+    dir: found.dir,
+    text: isText ? await found.file.text() : null,
+    dataUrl: isText ? null : await blobToDataUrl(found.file, found.key + ':' + found.file.lastModified + ':' + found.file.size),
+  };
 }
 
 // Texto de un .css o .js enlazado que no está abierto en Multipad pero sí en la carpeta del HTML.
@@ -1547,11 +1620,16 @@ async function setWsFolders(list) {
   refreshDocList();
 }
 
+let svgState = '';
 const refreshDocList = debounce(async () => {
   if ($('#sidebar').hidden) return;
-  const all = (await db.allDocs()).filter((r) => !aula.hiddenInList(r)).sort((a, b) => a.name.localeCompare(b.name));
+  const visible = (await db.allDocs()).filter((r) => !aula.hiddenInList(r)).sort((a, b) => a.name.localeCompare(b.name));
+  // Los .svg van en la sección Imágenes; esa lista solo se vuelve a dibujar si alguno cambió.
+  const all = visible.filter((r) => !isSvgDoc(r));
+  const nextSvg = visible.filter(isSvgDoc).map((r) => [r.id, r.name, r.folder, r.updated, r.content === r.savedContent].join('|')).join('\n');
+  if (nextSvg !== svgState) { svgState = nextSvg; refreshImages(); }
   const folders = await getWsFolders();
-  for (const r of all) {
+  for (const r of visible) {
     let p = r.folder || '';
     while (p && !folders.includes(p)) { folders.push(p); p = parentOf(p); }
   }
@@ -1753,8 +1831,8 @@ async function deleteWsFolder(f) {
 }
 
 async function newDocInFolder(f) {
-  if (aula.filesLocked()) return;
-  const rec = await createDoc({ name: await nextUntitledName(), folder: f });
+  if (aula.filesLocked('create')) return;
+  const rec = await createDoc({ name: await nextUntitledName(), folder: aula.newDocFolder() || f });
   collapsedFolders.delete(f);
   await openDocInPane(rec.id, focusedPane().id);
   refreshDocList();
@@ -1885,6 +1963,56 @@ function toggleSidebar(force) {
   if (show) { renderTree(); refreshDocList(); refreshImages(); }
   for (const v of allViews()) v.requestMeasure();
   syncActivity();
+}
+
+/* ------------------------------------------------------------------ vaciar el editor */
+
+// Deja Multipad como recién instalado: sin documentos, imágenes, carpetas, pestañas, otras ventanas ni procesos.
+// Se conservan los ajustes (tema, idioma) y, si los hay, los ejercicios y claves del docente.
+// Al final se recarga la página, que es lo único que garantiza que no quede nada en memoria.
+async function wipeWorkspace(notice, { hideClassroom = false } = {}) {
+  if (hideClassroom && settings.teacherTools) { settings.teacherTools = false; saveSettings(); }
+  stopSaving();
+  bc.postMessage({ type: 'wipe', from: WID });
+  await new Promise((r) => setTimeout(r, 400)); // lo que otra ventana estuviera guardando termina antes de borrar
+  await db.clearDocs();
+  await db.clearAssets();
+  for (const key of ['folders', 'wsFolders', ...aula.SESSION_KEYS]) await db.deleteKey(key);
+  await db.set('initialized', true);
+  for (const key of Object.keys(localStorage)) if (/^multipad:(layout:|windows$)/.test(key)) localStorage.removeItem(key);
+  restart(notice);
+}
+
+// Archivo → Cerrar todo: pregunta, ofrece una copia y deja el editor vacío.
+async function closeEverything() {
+  if (aula.inExercise()) { toast(t('closeAll.inExercise'), { timeout: 8000 }); return; }
+  await flushAll();
+  for (;;) {
+    const work = await aula.otherWork();
+    if (!work.n) break;
+    const choice = await confirmModal({
+      title: t('closeAll.title'),
+      text: t('closeAll.text', { n: work.n }),
+      buttons: [t('ui.cancel'), t('closeAll.backup'), t('closeAll.ok')],
+    });
+    if (!choice) return;
+    if (choice === 2) break;
+    await aula.downloadOtherWork(work);
+  }
+  await wipeWorkspace(t('closeAll.done'));
+}
+
+function stopSaving() {
+  wiping = true;
+  for (const d of docs.values()) clearTimeout(d.saveTimer);
+  aula.dropSession();
+  runner?.reset(true);
+}
+
+function restart(notice) {
+  sessionStorage.removeItem('multipad:wid');
+  if (notice) sessionStorage.setItem('multipad:notice', notice);
+  location.replace(location.pathname);
 }
 
 /* ------------------------------------------------------------------ varias ventanas y pantallas */
@@ -2051,6 +2179,12 @@ bc.addEventListener('message', async (e) => {
       updateStatus();
       break;
     }
+    case 'wipe':
+      // Otra ventana entregó el ejercicio: esta se cierra y, si el navegador no lo permite, arranca vacía.
+      stopSaving();
+      window.close();
+      setTimeout(() => restart(), 1500);
+      break;
     case 'deleted':
       closeDocEverywhereLocal(m.docId);
       refreshDocList();
@@ -2222,7 +2356,7 @@ const cmds = {
   saveAll: () => saveAll(),
   rename: () => renameDoc(activeDoc()),
   closeTab: () => { const p = focusedPane(); if (p?.active) closeTab(p.id, p.active); },
-  closeAll: () => { for (const p of [...layout.panes]) closeAllInPane(p.id); },
+  closeAll: () => closeEverything(),
   splitRight: () => { const p = addPane(focusedPane().id, 'row'); if (p) setFocus(p.id); },
   splitDown: () => { const p = addPane(focusedPane().id, 'column'); if (p) setFocus(p.id); },
   toggleDir: () => { layout.dir = layout.dir === 'row' ? 'column' : 'row'; renderPanes(); saveLayout(); },
@@ -2706,9 +2840,11 @@ async function start() {
     openWindow: (url, name, otherScreen) => openWindowUrl(url, name, otherScreen),
     onResize: () => { for (const v of allViews()) v.requestMeasure(); syncActivity(); },
     onRunning: (on) => { $('#btnRun').classList.toggle('running', on); },
+    onUserRun: () => aula.uncoverPreview(),
     markErrors,
     resolveAsset: (url, hostId) => resolveAsset(url, hostId),
     resolveText: (url, hostId) => resolveText(url, hostId),
+    resolveFile: (url, host) => resolveFile(url, host),
     assetDataUrl: (a) => blobToDataUrl(a.blob, a.id ? a.id + ':' + a.updated : null),
   });
 
@@ -2721,6 +2857,14 @@ async function start() {
       for (const pane of [...layout.panes]) for (const id of [...pane.tabs]) if (!keep.includes(id)) closeTab(pane.id, id, { keepPane: true });
     },
     buildPage: (host, files) => runner.buildPage(host, files),
+    closeRunPanel: () => runner?.close(),
+    resetRunPanel: () => runner?.reset(),
+    allAssets: () => db.allAssets(),
+    addMedia: (file, opts) => addImage(file, { quiet: true, ...opts }),
+    refreshImages: () => refreshImages(),
+    mediaType: (name) => imageType(name),
+    showSidebar: () => { if (window.innerWidth >= 700) toggleSidebar(true); },
+    wipeWorkspace: (notice, opts) => wipeWorkspace(notice, opts),
     refreshDocList: () => refreshDocList(),
     downloadBlob: (blob, name) => downloadBlob(blob, name),
     showMenu: (items, pos, btn) => showMenu(items, pos, btn),
@@ -2774,12 +2918,14 @@ async function start() {
     if (!settings.teacherTools) { settings.teacherTools = true; saveSettings(); }
     toast(t('aula.teacherOn'), { timeout: 9000 });
   }
+  const notice = sessionStorage.getItem('multipad:notice');
+  if (notice) { sessionStorage.removeItem('multipad:notice'); toast(notice, { timeout: 9000 }); }
   await aula.openPending();
 }
 
 window.addEventListener('pagehide', () => {
   flushAll();
-  if (layout) localStorage.setItem(layoutKey(), JSON.stringify({ ...layout, saved: Date.now() }));
+  if (layout && !wiping) localStorage.setItem(layoutKey(), JSON.stringify({ ...layout, saved: Date.now() }));
   bc.postMessage({ type: 'bye', wid: WID, from: WID });
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushAll(); });

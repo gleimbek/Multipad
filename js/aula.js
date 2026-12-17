@@ -1,11 +1,10 @@
-// Modo aula: el docente crea un ejercicio y lo comparte por enlace o archivo .mpaula;
-// el alumno lo resuelve, lo comprueba con las pruebas y entrega un .zip; el docente revisa las entregas.
-// No hay servidor: el ejercicio viaja dentro del enlace (después del #, que el navegador no envía)
-// y la entrega es un archivo que el alumno sube a Canvas, Classroom o donde indique el docente.
-import { $, el, uid, toast, openModal, promptModal, confirmModal, makeZip, readZip } from './util.js';
+// Modo aula Student/Teacher: el assignment se comparte como .mpaula y las entregas
+// se guardan automáticamente en Supabase para su revisión desde el panel docente.
+import { $, el, uid, toast, openModal, promptModal, confirmModal, makeZip, readZip, MEDIA_RE, isMediaFile } from './util.js';
 import { t } from './i18n.js';
 import { db } from './db.js';
 import { generateTests, sameTest } from './aula-gen.js';
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from './aula-cloud.js';
 
 export const TEST_TYPES = ['exists', 'count', 'text', 'style', 'attr', 'click', 'console', 'noerror', 'source', 'js'];
 const FIELDS = {
@@ -22,13 +21,27 @@ const FIELDS = {
 };
 // Campos que se pueden dejar vacíos.
 const OPTIONAL = { attr: ['value'], source: ['n'] };
-const LIMITS = { title: 200, instructions: 50000, files: 20, fileName: 100, fileSize: 500000, tests: 60, field: 2000 };
+const LIMITS = { title: 200, instructions: 50000, files: 60, media: 60, mediaTotal: 60 * 1024 * 1024, zipTotal: 14.5 * 1024 * 1024, fileName: 100, fileSize: 500000, tests: 60, field: 2000 };
 const HASH_KEY = 'aula=';
 const ACTIVE_KEY = 'aula:active';
 const MINE_KEY = 'aula:mine';
 const NAME_KEY = 'aula:name';
+const CODE_KEY = 'aula:student-code';
+const TEACHER_KEY_PREFIX = 'aula:teacher-key:';
+// Lo que pertenece a la sesión del alumno y se borra al entregar.
+export const SESSION_KEYS = [ACTIVE_KEY, NAME_KEY, CODE_KEY];
+const unlockedTeacherKeys = new Map();
 
 let api = null;
+const newSubmissionId = () => {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  const b = new Uint8Array(16); (globalThis.crypto?.getRandomValues ? crypto.getRandomValues(b) : b.forEach((_, i) => { b[i] = Math.floor(Math.random() * 256); }));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
+let submitting = false;
+let pendingSubmit = null; // intento de entrega en curso (ID estable para reintentos)
 let active = null; // { ex, folder, docIds: {name: id}, name, startedAt, activeMs, events: [], lastResults, submittedAt }
 let lastCopy = null; // { text, docId }: lo último que se copió desde un editor de Multipad
 let allowedExternalPaste = false;
@@ -43,6 +56,76 @@ const cleanFolder = (s) => String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g,
 const normText = (s) => String(s || '').replace(/\r\n?/g, '\n');
 const fmtMin = (ms) => (ms > 0 ? Math.max(1, Math.round(ms / 60000)) : 0);
 const fmtTime = (ts) => (ts ? new Date(ts).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—');
+
+const CLOUD_FUNCTION = `${SUPABASE_URL}/functions/v1/multipad-submissions`;
+async function cloudRequest(action, payload = {}) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    throw new Error('El servidor de entregas no está configurado. Avisa al docente.');
+  }
+  let response;
+  try {
+    response = await fetch(CLOUD_FUNCTION, {
+      method: 'POST',
+      // Supabase recomienda enviar la publishable key en apikey.
+      // No se envía como Bearer porque no es un JWT de usuario y esta función
+      // tiene verify_jwt=false; la contraseña docente se valida dentro de la función.
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY },
+      body: JSON.stringify({ action, ...payload }),
+      cache: 'no-store',
+    });
+  } catch (err) {
+    const detail = err?.message || String(err || '');
+    throw new Error(
+      `No hay conexión con el servidor de entregas (${detail}). Revisa tu internet; si persiste, avisa al docente.`
+    );
+  }
+  const raw = await response.text();
+  let data = {};
+  try { data = raw ? JSON.parse(raw) : {}; } catch { data = { error: raw.slice(0, 500) }; }
+  if (!response.ok || data.error) {
+    const code = response.headers.get('sb-error-code');
+    const err = new Error(`${data.error || `El servidor respondió ${response.status}`}${code ? ` (${code})` : ''}`);
+    err.status = response.status;
+    throw err;
+  }
+  return data;
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function blobToBase64(blob) {
+  return blob.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    return btoa(binary);
+  });
+}
+async function cloudDownload(submissionId, teacherPassword) {
+  const result = await cloudRequest('download', { submission_id: submissionId, ...(teacherPassword ? { teacher_password: teacherPassword } : {}) });
+  const response = await fetch(result.signed_url);
+  if (!response.ok) throw new Error('No se pudo descargar el ZIP.');
+  return await response.blob();
+}
+
+
+function secretPrompt({ title, text, placeholder }) {
+  return new Promise((resolve) => {
+    const input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: placeholder || 'Contraseña' });
+    let close;
+    const done = (value) => { close(); resolve(value); };
+    const box = el('form', { class: 'modal', onsubmit: (e) => { e.preventDefault(); done(input.value || null); } },
+      el('h2', { text }), el('p', { text: title }), input,
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', class: 'btn', text: t('ui.cancel'), onclick: () => done(null) }),
+        el('button', { type: 'submit', class: 'btn primary', text: t('ui.ok') })));
+    close = openModal(box); input.focus();
+  });
+}
 
 function b64u(bytes) {
   let s = '';
@@ -80,6 +163,73 @@ async function sha256(text) {
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+async function passwordKey(password, salt) {
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function ensureTeacherKey(ex) {
+  if (ex.teacherKeyId && ex.teacherPublicKey) {
+    if (await db.get(TEACHER_KEY_PREFIX + ex.teacherKeyId)) return true;
+    toast('Este assignment ya tiene una clave, pero no está su backup privado en este navegador. Importa el archivo .mpkey antes de volver a compartirlo.', { timeout: 10000 });
+    return false;
+  }
+  const keyId = uid() + uid() + Date.now().toString(36);
+  const pair = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 3072, publicExponent: new Uint8Array([1,0,1]), hash: 'SHA-256' }, true, ['encrypt', 'decrypt']);
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privateJwk = JSON.stringify(await crypto.subtle.exportKey('jwk', pair.privateKey));
+  let password = await secretPrompt({ title: 'Crea una contraseña para proteger la clave privada. La necesitarás al revisar las entregas. Guárdala en un lugar seguro.', text: 'Proteger la clave privada del docente', placeholder: 'Contraseña segura' });
+  if (!password || password.length < 10) { toast('La contraseña debe tener al menos 10 caracteres. Vuelve a exportar el assignment.'); return false; }
+  const again = await secretPrompt({ title: 'Escribe nuevamente la contraseña de la clave del docente.', text: 'Confirmar contraseña', placeholder: 'Repetir contraseña' });
+  if (again !== password) { toast('Las contraseñas no coinciden. No se creó la clave.'); return false; }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const wrapping = await passwordKey(password, salt);
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrapping, new TextEncoder().encode(privateJwk));
+  const privateRecord = { salt: b64u(salt), iv: b64u(iv), cipher: b64u(new Uint8Array(cipher)), createdAt: Date.now() };
+  await db.set(TEACHER_KEY_PREFIX + keyId, privateRecord);
+  unlockedTeacherKeys.set(keyId, pair.privateKey);
+  ex.teacherKeyId = keyId;
+  ex.teacherPublicKey = publicJwk;
+  toast('Clave del docente creada y protegida en este navegador. Descarga también el backup .mpkey desde el botón de respaldo.');
+  return true;
+}
+async function getTeacherPrivateKey(ex) {
+  if (unlockedTeacherKeys.has(ex.teacherKeyId)) return unlockedTeacherKeys.get(ex.teacherKeyId);
+  const saved = await db.get(TEACHER_KEY_PREFIX + ex.teacherKeyId);
+  if (!saved) throw new Error('No se encuentra la clave privada de este docente en este navegador.');
+  const password = await secretPrompt({ title: 'Introduce la contraseña creada al exportar el assignment.', text: 'Desbloquear clave del docente', placeholder: 'Contraseña de la clave' });
+  if (!password) throw new Error('Se canceló el desbloqueo de la clave.');
+  try {
+    const key = await passwordKey(password, unb64u(saved.salt));
+    const raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64u(saved.iv) }, key, unb64u(saved.cipher));
+    const privateJwk = JSON.parse(new TextDecoder().decode(raw));
+    const privateKey = await crypto.subtle.importKey('jwk', privateJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
+    unlockedTeacherKeys.set(ex.teacherKeyId, privateKey);
+    return privateKey;
+  } catch { throw new Error('Contraseña incorrecta o clave privada dañada.'); }
+}
+async function encryptSubmission(ex, payload) {
+  if (!ex.teacherPublicKey || !ex.teacherKeyId) throw new Error('Este assignment no contiene la clave pública del docente. El docente debe volver a exportarlo desde Multipad.');
+  const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, bytes);
+  const rawAes = await crypto.subtle.exportKey('raw', aes);
+  const pub = await crypto.subtle.importKey('jwk', ex.teacherPublicKey, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+  const wrapped = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pub, rawAes);
+  return { mp: 'aula-encrypted', v: 1, alg: 'RSA-OAEP-256+A256GCM', keyId: ex.teacherKeyId, iv: b64u(iv), wrappedKey: b64u(new Uint8Array(wrapped)), ciphertext: b64u(new Uint8Array(cipher)) };
+}
+async function decryptSubmission(envelope) {
+  const keyId = envelope.keyId;
+  if (!keyId) throw new Error('La entrega cifrada no identifica la clave del docente.');
+  const keyEx = { teacherKeyId: keyId };
+  const privateKey = await getTeacherPrivateKey(keyEx);
+  const rawAes = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, unb64u(envelope.wrappedKey));
+  const aes = await crypto.subtle.importKey('raw', rawAes, { name: 'AES-GCM' }, false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64u(envelope.iv) }, aes, unb64u(envelope.ciphertext));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
 /* ---------------- formato del ejercicio ---------------- */
 
 // Revisa y limpia un ejercicio que llega de un enlace o archivo (puede venir de cualquiera).
@@ -97,23 +247,46 @@ function validate(raw) {
       if (x.label) test.label = str(x.label, 300);
       return test;
     });
+  // Imágenes, audio y video. En el archivo .mpaula vienen en base64 (data); dentro de Multipad, como blob.
+  const media = [];
+  let mediaBytes = 0;
+  for (const m of (Array.isArray(raw.media) ? raw.media : []).slice(0, LIMITS.media)) {
+    const name = cleanName(m?.name);
+    if (!name || !MEDIA_RE.test(name)) continue;
+    const type = api.mediaType(name);
+    const blob = m.blob instanceof Blob ? m.blob : typeof m.data === 'string' ? new Blob([base64ToBytes(m.data)], { type }) : null;
+    if (!blob) continue;
+    mediaBytes += blob.size;
+    if (mediaBytes > LIMITS.mediaTotal) throw new Error('media');
+    media.push({ name, type, blob });
+  }
   return {
     mp: 'aula',
     v: 1,
+    media,
     id: str(raw.id, 40) || uid(),
     title: str(raw.title, LIMITS.title).trim() || 'Ejercicio',
     instructions: str(raw.instructions, LIMITS.instructions),
     files,
     tests,
-    exam: !!raw.exam,
+    exam: true,
     // Ejercicios de la versión 1.5 no traen esta opción: ahí solo el examen bloqueaba el pegado.
-    blockPaste: raw.blockPaste === undefined ? !!raw.exam : (!!raw.blockPaste || !!raw.exam),
-    showResults: raw.showResults !== false,
+    blockPaste: true,
+    showResults: false,
     salt: str(raw.salt, 40),
+    teacherKeyId: str(raw.teacherKeyId, 80),
+    teacherPublicKey: raw.teacherPublicKey && typeof raw.teacherPublicKey === 'object' ? raw.teacherPublicKey : null,
   };
 }
 
 const publicExercise = (ex) => validate({ ...ex, mp: 'aula' });
+
+async function exerciseFile(ex) {
+  const out = publicExercise(ex);
+  const media = [];
+  for (const m of out.media) media.push({ name: m.name, type: m.type, data: await blobToBase64(m.blob) });
+  return new Blob([JSON.stringify({ ...out, media })], { type: 'application/json' });
+}
 
 export async function exerciseToLink(ex) {
   const data = b64u(await deflate(JSON.stringify(publicExercise(ex))));
@@ -228,14 +401,17 @@ async function saveActive() {
 }
 const saveActiveSoon = () => { if (!saveSoon) saveSoon = setTimeout(saveActive, 4000); };
 
-async function askName(force = false) {
+async function askStudentIdentity(force = false) {
+  let code = (await db.get(CODE_KEY)) || '';
   let name = (await db.get(NAME_KEY)) || '';
-  if (name && !force) return name;
-  name = await promptModal({ title: t('aula.nameTitle'), text: t('aula.nameText'), value: name, placeholder: t('aula.namePh') });
+  if (!force && active?.studentCode && active?.name) return { code: active.studentCode, name: active.name };
+  code = await promptModal({ title: 'Registro del estudiante · 1 de 2', text: 'Introduce tu código de estudiante asignado por el docente.', value: code, placeholder: 'Código de estudiante' });
+  if (!code) return null;
+  name = await promptModal({ title: 'Registro del estudiante · 2 de 2', text: 'Escribe tu nombre y apellido como aparecen en Canvas.', value: name, placeholder: 'Nombre y apellido' });
   if (!name) return null;
-  name = name.slice(0, 80);
-  await db.set(NAME_KEY, name);
-  return name;
+  code = code.trim().slice(0, 80); name = name.trim().slice(0, 80);
+  await db.set(CODE_KEY, code); await db.set(NAME_KEY, name);
+  return { code, name };
 }
 
 async function startExercise(ex) {
@@ -246,20 +422,21 @@ async function startExercise(ex) {
   if (!active || active.ex.id !== ex.id) {
     const ok = await confirmModal({
       title: t('aula.openTitle', { title: ex.title }),
-      text: t('aula.openText', { n: ex.files.length, tests: ex.tests.length }) + (ex.blockPaste ? ' ' + t('aula.openBlock') : '') + (ex.exam ? ' ' + t('aula.openExam') : ''),
+      text: t('aula.openText', { n: ex.files.length + ex.media.length }) + (ex.blockPaste ? ' ' + t('aula.openBlock') : '') + (ex.exam ? ' ' + t('aula.openExam') : ''),
       buttons: [t('ui.cancel'), t('aula.openOk')],
     });
     if (!ok) return;
   }
   const prev = (await db.get(ACTIVE_KEY));
   const same = prev && prev.ex?.id === ex.id ? prev : null;
-  const name = (same?.name) || await askName();
-  if (!name) { toast(t('aula.needName')); return; }
+  const identity = same?.studentCode && same?.name ? { code: same.studentCode, name: same.name } : await askStudentIdentity();
+  if (!identity) { toast('Debes completar el registro para abrir este assignment.'); return; }
   active = same || {
     ex,
     folder: 'Aula/' + cleanFolder(ex.title),
     docIds: {},
-    name,
+    name: identity.name,
+    studentCode: identity.code,
     startedAt: Date.now(),
     activeMs: 0,
     events: [],
@@ -268,8 +445,10 @@ async function startExercise(ex) {
     history: { events: [], truncated: false },
   };
   active.ex = ex;
+  active.name = identity.name; active.studentCode = identity.code;
   // Crea los archivos iniciales que falten (si ya los tenía, se conserva su trabajo).
   // Si ya hay archivos de este ejercicio en su carpeta (por ejemplo, salió y volvió a entrar), se reutilizan.
+  if (!same) api.resetRunPanel?.();
   const inFolder = (await api.allDocs()).filter((d) => (d.folder || '') === active.folder);
   for (const f of ex.files) {
     const id = active.docIds[f.name];
@@ -279,13 +458,21 @@ async function startExercise(ex) {
     const rec = await api.createDoc({ name: f.name, content: f.content, savedContent: '', folder: active.folder });
     active.docIds[f.name] = rec.id;
   }
+  // Las imágenes, el audio y el video van a la sección Imágenes. Después no hace falta cargarlos en la sesión.
+  const have = new Set((await sessionMedia()).map((a) => a.name));
+  for (const m of ex.media) {
+    if (!have.has(m.name)) await api.addMedia(new File([m.blob], m.name, { type: m.type }), { folder: active.folder, given: true });
+  }
+  active.ex = { ...ex, media: [] };
   await saveActive();
+  api.showSidebar();
   api.refreshDocList();
+  api.refreshImages();
   // En examen se cierran las pestañas de otros documentos.
   if (ex.exam) api.closeTabsExcept(Object.values(active.docIds));
   // Abre todos los archivos del ejercicio en pestañas y deja activo el HTML.
   for (const f of ex.files) await api.showDoc(active.docIds[f.name]);
-  const first = ex.files.find((f) => /\.html?$/i.test(f.name)) || ex.files[0];
+  const first = ex.files.find((f) => /^index\.html?$/i.test(f.name)) || ex.files.find((f) => /\.html?$/i.test(f.name)) || ex.files[0];
   if (first) await api.showDoc(active.docIds[first.name]);
   renderBar();
   openDrawer('instructions');
@@ -326,11 +513,27 @@ function pickFiles(accept, multiple, onFiles) {
 
 async function studentFiles() {
   const out = [];
-  for (const f of active.ex.files) {
-    const d = await api.docText(active.docIds[f.name]);
-    out.push({ name: f.name, text: d ? d.text : '', id: d?.id });
+  // También cuenta un archivo del ejercicio que el alumno haya movido a otra carpeta.
+  const ids = new Set(Object.values(active.docIds));
+  const docs = (await api.allDocs()).filter((d) => (d.folder || '') === active.folder || ids.has(d.id));
+  for (const d of docs) {
+    const current = await api.docText(d.id);
+    out.push({ name: cleanName(d.name), text: current ? current.text : '', id: d.id });
   }
   return out;
+}
+
+const sessionMedia = async () => (await api.allAssets()).filter((a) => (a.folder || '') === active.folder);
+
+// Dónde va cada imagen dentro del ZIP: en la ruta con la que la llama el HTML (images/foto.png), para que
+// la página descomprimida también funcione. Si el código no la nombra, en la raíz.
+function mediaPath(name, files) {
+  const re = new RegExp(`["'(=]\\s*((?:[\\w. %-]+/)*)${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '(?: |%20)')}`, 'gi');
+  for (const f of files) {
+    const dir = /\.html?$/i.test(f.name) && [...f.text.matchAll(re)].map((m) => m[1]).find((d) => d.replace(/^(\.?\/)+/, ''));
+    if (dir && !dir.includes('..')) return decodeURI(dir).replace(/^(\.?\/)+/, '') + name;
+  }
+  return name;
 }
 
 function renderBar() {
@@ -371,73 +574,50 @@ a{color:${dark ? '#6ea2ff' : '#1f63e6'}}img{max-width:100%}li{margin:.2em 0}
 
 // Barra de formato para el cuadro de instrucciones: envuelve la selección con Markdown o con <mark>/<span>.
 function formatBar(area, onChange) {
-  const put = (text, selFrom, selTo) => {
+  const run = (command, value = null) => {
     area.focus();
-    // execCommand conserva Ctrl+Z; si el navegador no lo acepta, se usa setRangeText.
-    const start = area.selectionStart;
-    if (!document.execCommand('insertText', false, text)) area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
-    area.setSelectionRange(start + selFrom, start + selTo);
+    try {
+      if (command === 'fontSize' || command === 'foreColor' || command === 'hiliteColor') document.execCommand('styleWithCSS', false, true);
+      document.execCommand(command, false, value);
+    } catch {}
     onChange();
   };
-  const wrap = (before, after, ph) => {
-    const sel = area.value.slice(area.selectionStart, area.selectionEnd) || ph;
-    put(before + sel + after, before.length, before.length + sel.length);
-  };
-  const lines = (fn) => {
-    const v = area.value;
-    const from = v.lastIndexOf('\n', area.selectionStart - 1) + 1;
-    let to = v.indexOf('\n', Math.max(area.selectionEnd - (area.selectionEnd > area.selectionStart ? 1 : 0), area.selectionStart));
-    if (to < 0) to = v.length;
-    area.setSelectionRange(from, to);
-    const out = v.slice(from, to).split('\n').map(fn).join('\n');
-    put(out, 0, out.length);
-  };
-  const actions = {
-    bold: () => wrap('**', '**', t('aula.fmt.text')),
-    italic: () => wrap('*', '*', t('aula.fmt.text')),
-    heading: () => lines((l) => (/^#{1,3} /.test(l) ? l.replace(/^#{1,3} /, '') : '## ' + l)),
-    bullets: () => lines((l) => (/^- /.test(l) ? l.slice(2) : '- ' + l)),
-    numbers: () => { let n = 0; lines((l) => (/^\d+\. /.test(l) ? l.replace(/^\d+\. /, '') : `${++n}. ${l}`)); },
-    code: () => wrap('`', '`', 'h1'),
-    link: () => {
-      const sel = area.value.slice(area.selectionStart, area.selectionEnd) || t('aula.fmt.text');
-      const text = `[${sel}](https://)`;
-      put(text, sel.length + 3, text.length - 1);
-    },
-    mark: () => wrap('<mark>', '</mark>', t('aula.fmt.text')),
-  };
-  const btn = (key, label, title) => {
+  const btn = (key, label, title, command, value = null) => {
     const b = el('button', { type: 'button', class: 'aula-fmt-btn fmt-' + key, title, 'aria-label': title }, label);
-    b.addEventListener('mousedown', (e) => e.preventDefault()); // no perder la selección
-    b.addEventListener('click', () => actions[key]());
+    b.addEventListener('mousedown', (e) => e.preventDefault());
+    b.addEventListener('click', () => run(command, value));
     return b;
   };
   const bar = el('div', { class: 'aula-fmt', role: 'toolbar', 'aria-label': t('aula.fmt.bar') },
-    btn('bold', el('b', { text: 'B' }), t('aula.fmt.bold') + ' (Ctrl+B)'),
-    btn('italic', el('i', { text: 'I' }), t('aula.fmt.italic') + ' (Ctrl+I)'),
-    btn('heading', 'H', t('aula.fmt.heading')),
-    btn('bullets', '•', t('aula.fmt.bullets')),
-    btn('numbers', '1.', t('aula.fmt.numbers')),
-    btn('link', t('aula.fmt.linkShort'), t('aula.fmt.link') + ' (Ctrl+K)'),
-    btn('code', '</>', t('aula.fmt.code')),
-    el('span', { class: 'sep' }),
-    btn('mark', el('mark', { text: 'ab' }), t('aula.fmt.mark')));
+    btn('bold', el('b', { text: 'B' }), t('aula.fmt.bold'), 'bold'),
+    btn('italic', el('i', { text: 'I' }), t('aula.fmt.italic'), 'italic'),
+    btn('underline', el('u', { text: 'U' }), t('aula.fmt.underline'), 'underline'),
+    btn('heading', 'H2', t('aula.fmt.heading'), 'formatBlock', 'h2'),
+    btn('bullets', '•', t('aula.fmt.bullets'), 'insertUnorderedList'),
+    btn('numbers', '1.', t('aula.fmt.numbers'), 'insertOrderedList'),
+    btn('link', t('aula.fmt.linkShort'), t('aula.fmt.link'), 'createLink', 'https://'),
+    btn('code', '</>', t('aula.fmt.code'), 'formatBlock', 'pre'),
+    btn('mark', el('mark', { text: 'ab' }), t('aula.fmt.mark'), 'hiliteColor', '#ffe066'));
+  const size = el('select', { class: 'aula-fmt-size', 'aria-label': t('aula.fmt.size') },
+    ...[['2', 'Pequeño'], ['3', 'Normal'], ['4', 'Grande'], ['5', 'Muy grande']].map(([v, label]) => el('option', { value: v, text: label })));
+  size.value = '3';
+  size.addEventListener('change', () => run('fontSize', size.value));
+  bar.append(size, el('span', { class: 'sep' }));
   TEXT_COLORS.forEach((c, i) => {
     const name = t('aula.fmt.c' + i);
     const b = el('button', { type: 'button', class: 'aula-fmt-btn swatch', title: t('aula.fmt.color', { color: name }), 'aria-label': t('aula.fmt.color', { color: name }) },
       el('span', { style: `background:${c}` }));
     b.addEventListener('mousedown', (e) => e.preventDefault());
-    b.addEventListener('click', () => wrap(`<span style="color:${c}">`, '</span>', t('aula.fmt.text')));
+    b.addEventListener('click', () => run('foreColor', c));
     bar.append(b);
   });
   area.addEventListener('keydown', (e) => {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-    const k = { b: 'bold', i: 'italic', k: 'link' }[e.key.toLowerCase()];
-    if (k) { e.preventDefault(); e.stopPropagation(); actions[k](); }
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const cmd = { b: 'bold', i: 'italic', u: 'underline' }[e.key.toLowerCase()];
+    if (cmd) { e.preventDefault(); run(cmd); }
   });
   return bar;
 }
-
 async function openDrawer(tab = drawerTab) {
   if (!active) return;
   drawerTab = tab;
@@ -476,6 +656,10 @@ function closeDrawer() {
   $('#aulaBtnCheck')?.classList.remove('on');
   api?.onLayout();
 }
+// El panel de instrucciones se abre encima de la vista previa: al ejecutar se quita para poder usar la página.
+export function uncoverPreview() {
+  if (!$('#aulaDrawer').hidden) closeDrawer();
+}
 function toggleDrawer(tab) {
   if (!$('#aulaDrawer').hidden && drawerTab === tab) closeDrawer(); else openDrawer(tab);
 }
@@ -492,47 +676,131 @@ async function check({ quiet = false } = {}) {
   return results;
 }
 
-async function submit() {
-  if (!active) return;
-  const name = active.name || await askName();
-  if (!name) return;
-  const files = await studentFiles();
-  const zipName = `${slug(active.ex.title)}-${slug(name)}.zip`;
-  const ok = await confirmModal({
-    title: t('aula.submitTitle'),
-    text: t('aula.submitText', { name, file: zipName, n: files.length }),
-    buttons: [t('ui.cancel'), t('aula.submitOk')],
-  });
-  if (!ok) return;
-  const results = active.ex.tests.length ? await runTests(files, active.ex.tests) : [];
-  active.lastResults = results;
-  active.submittedAt = Date.now();
-  const leaves = active.events.filter((e) => e.type === 'leave');
-  const meta = {
-    mp: 'aula-entrega',
-    v: 1,
-    exercise: publicExercise(active.ex),
-    student: name,
-    startedAt: active.startedAt,
-    submittedAt: active.submittedAt,
-    activeMinutes: fmtMin(active.activeMs),
-    tests: { passed: score(results), total: active.ex.tests.length, results },
-    exam: active.ex.exam ? {
-      leaves: leaves.length,
-      awaySeconds: Math.round(leaves.reduce((s, e) => s + (e.ms || 0), 0) / 1000),
-      pastesBlocked: active.events.filter((e) => e.type === 'paste').length,
-      events: active.events.slice(-200),
-    } : null,
-    files: files.map((f) => f.name),
-    writing: writingStats(),
-    history: { files: active.ex.files.map((f) => f.name), truncated: !!active.history?.truncated, events: active.history?.events || [] },
+// Documentos e imágenes que no son del ejercicio. Al entregar también se borran, así que antes se ofrece bajarlos.
+// Sin ejercicio activo, es todo lo que hay en el editor (lo usa Archivo → Cerrar todo).
+export async function otherWork() {
+  const ids = new Set(Object.values(active?.docIds || {}));
+  const docs = (await api.allDocs()).filter((d) => (!active || (d.folder || '') !== active.folder) && !ids.has(d.id)
+    && d.text.trim() && !(d.name === t('welcome.name') && d.text === t('welcome.doc')));
+  const media = (await api.allAssets()).filter((a) => !active || (a.folder || '') !== active.folder);
+  return { docs, media, n: docs.length + media.length };
+}
+
+export async function downloadOtherWork({ docs, media }) {
+  const used = new Set();
+  const free = (folder, name) => {
+    const dot = name.lastIndexOf('.');
+    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    let path;
+    for (let i = 1; !path || used.has(path.toLowerCase()); i++) path = (folder ? folder + '/' : '') + stem + (i > 1 ? ` (${i})` : '') + ext;
+    used.add(path.toLowerCase());
+    return path;
   };
-  meta.fingerprint = await fingerprint(meta, files);
-  const zip = makeZip([...files.map((f) => ({ path: f.name, text: f.text })), { path: 'entrega.json', text: JSON.stringify(meta, null, 2) }]);
-  api.downloadBlob(zip, zipName);
-  await saveActive();
-  renderBar();
-  toast(t('aula.submitted', { file: zipName }), { timeout: 12000 });
+  const entries = docs.map((d) => ({ path: free(d.folder, d.name), text: d.text }));
+  for (const a of media) entries.push({ path: free(a.folder || 'images', a.name), bytes: new Uint8Array(await a.blob.arrayBuffer()) });
+  api.downloadBlob(makeZip(entries), 'multipad-backup.zip');
+}
+
+async function submit() {
+  if (!active || submitting) return;
+  submitting = true;
+  try { await submitNow(); } finally { submitting = false; }
+}
+
+async function submitNow() {
+  const name = active.name;
+  if (!name || !active.studentCode) { toast(t('aula.needIdentity')); return; }
+  const files = await studentFiles();
+  const media = await sessionMedia();
+  if (!files.length) { toast(t('aula.noStudentFiles')); return; }
+
+  // El servidor acepta ZIP de hasta 15 MB. Lo del alumno va siempre; lo que incluyó el docente, mientras quepa.
+  const enc = new TextEncoder();
+  let total = files.reduce((n, f) => n + enc.encode(f.text).length + 300, 1000);
+  const chosen = media.filter((a) => !a.given);
+  total += chosen.reduce((n, a) => n + a.size + 300, 0);
+  if (total > LIMITS.zipTotal) {
+    const big = [...chosen].sort((a, b) => b.size - a.size).slice(0, 3).map((a) => `${a.name} (${(a.size / 1048576).toFixed(1)} MB)`).join(', ');
+    toast(t('aula.tooBig', { mb: (total / 1048576).toFixed(1), big }), { timeout: 14000 });
+    return;
+  }
+  const skipped = [];
+  for (const a of media.filter((x) => x.given).sort((x, y) => x.size - y.size)) {
+    if (total + a.size + 300 > LIMITS.zipTotal) { skipped.push(a.name); continue; }
+    total += a.size + 300;
+    chosen.push(a);
+  }
+
+  const zipName = `${slug(active.ex.title)}-${slug(name)}.zip`;
+  for (;;) {
+    const others = await otherWork();
+    const choice = await confirmModal({
+      title: t('aula.submitTitle'),
+      text: t('aula.submitText2', { name, file: zipName, n: files.length + chosen.length }) + (others.n ? ' ' + t('aula.submitOthers', { n: others.n }) : ''),
+      buttons: others.n ? [t('ui.cancel'), t('aula.submitBackup'), t('aula.submitOk2')] : [t('ui.cancel'), t('aula.submitOk2')],
+    });
+    if (!choice) return;
+    if (others.n && choice === 1) { await downloadOtherWork(others); continue; }
+    break;
+  }
+  const submittedAt = Date.now();
+  const register = [
+    `ID: ${active.studentCode}`,
+    `Nombre: ${name}`,
+    `Fecha de entrega: ${new Date(submittedAt).toISOString()}`,
+    `Assignment: ${active.ex.title}`,
+    ...(skipped.length ? [`Archivos del docente no incluidos por su peso: ${skipped.join(', ')}`] : []),
+  ].join('\r\n') + '\r\n';
+  const zipEntries = files.map((f) => {
+    let path = cleanName(f.name);
+    if (path.toLowerCase() === 'register.txt') path = 'student_register.txt';
+    return { path, text: String(f.text ?? '') };
+  });
+  for (const a of chosen) zipEntries.push({ path: mediaPath(a.name, files), bytes: new Uint8Array(await a.blob.arrayBuffer()), stamp: `${a.size}:${a.updated}` });
+  zipEntries.push({ path: 'register.txt', text: register });
+  const zip = makeZip(zipEntries);
+  // Copia local para el alumno: se descarga ANTES de enviar, así conserva su ZIP aunque falle la red.
+  // En un reintento con el mismo contenido se reutiliza el mismo ID de entrega (evita duplicados)
+  // y no se vuelve a descargar.
+  const sig = JSON.stringify(zipEntries.filter((e) => e.path !== 'register.txt').map((e) => [e.path, e.stamp || e.text]));
+  if (!pendingSubmit || pendingSubmit.sig !== sig || pendingSubmit.folder !== active.folder) {
+    pendingSubmit = { id: newSubmissionId(), sig, folder: active.folder, downloadedAt: 0 };
+  }
+  if (!pendingSubmit.downloadedAt) {
+    try { api.downloadBlob(zip, zipName); pendingSubmit.downloadedAt = Date.now(); }
+    catch (err) { toast(t('aula.zipFail', { msg: err.message || err }), { timeout: 8000 }); }
+  }
+  try {
+    toast(t('aula.sending'), { timeout: 30000 });
+    await cloudRequest('submit', {
+      submission_id: pendingSubmit.id,
+      assignment_id: String(active.ex.id),
+      assignment_title: String(active.ex.title),
+      student_id: String(active.studentCode),
+      student_name: String(name),
+      submitted_at: new Date(submittedAt).toISOString(),
+      file_name: zipName,
+      zip_base64: await blobToBase64(zip),
+    });
+  } catch (err) {
+    toast(t('aula.sendFail', { msg: err.message }), { timeout: 12000 });
+    return;
+  }
+  // La recarga cancelaría una descarga recién iniciada: se le da tiempo a empezar.
+  const wait = 1200 - (Date.now() - pendingSubmit.downloadedAt);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  // El menú Aula queda oculto hasta que el docente vuelva a activar sus herramientas en Ajustes.
+  await api.wipeWorkspace(t('aula.sentClean'), { hideClassroom: true });
+}
+
+export const inExercise = () => !!active;
+
+// Olvida la sesión sin guardarla: el editor se está vaciando.
+export function dropSession() {
+  clearTimeout(saveSoon);
+  saveSoon = null;
+  active = null;
+  pendingSubmit = null;
 }
 
 // Huella de la entrega: detecta cambios hechos a mano en el .zip. No es una firma: quien conozca
@@ -550,22 +818,46 @@ async function leaveExercise() {
   if (!active) return;
   const ok = await confirmModal({ title: t('aula.leaveTitle'), text: t('aula.leaveText', { folder: active.folder }), buttons: [t('ui.cancel'), t('aula.leaveOk')] });
   if (!ok) return;
+  // Se cierra todo lo del ejercicio (pestañas, vista previa, barra) y el editor vuelve a su modo normal.
+  // Los archivos quedan guardados en su carpeta.
+  const folder = active.folder;
+  const keepTabs = (await api.allDocs()).filter((d) => (d.folder || '') !== folder).map((d) => d.id);
+  api.closeTabsExcept(keepTabs);
+  api.resetRunPanel?.();
+  api.closeRunPanel?.();
   active = null;
+  pendingSubmit = null;
   await saveActive();
-  renderBar();
   api.refreshDocList();
+  renderBar();
 }
 
 /* ---------------- bloqueo de pegado e historial de escritura ---------------- */
 
 const exerciseDocIds = () => (active ? Object.values(active.docIds) : []);
+export function registerExerciseDoc(id, name) { if (active && id && name) { active.docIds[name] = id; saveActiveSoon(); } }
+// Actualiza el índice de archivos de la sesión cuando el alumno renombra uno propio.
+export function renameExerciseDoc(id, oldName, newName) {
+  if (!active || !id) return false;
+  const entries = Object.entries(active.docIds);
+  const index = entries.findIndex(([, docId]) => docId === id);
+  // Los archivos que dio el docente se siguen buscando por su nombre original.
+  if (index < 0 || active.ex.files.some((f) => f.name === entries[index][0])) return false;
+  // Sustituir la clave en la misma posición conserva los índices usados por el historial de escritura.
+  entries[index] = [newName, id];
+  active.docIds = Object.fromEntries(entries);
+  saveActiveSoon();
+  return true;
+}
 const isExerciseDoc = (docId) => exerciseDocIds().includes(docId);
 const blocks = () => !!active && (active.ex.blockPaste || active.ex.exam);
 const blocksDoc = (docId) => blocks() && isExerciseDoc(docId);
 const BULK = 30; // caracteres que entran de una sola vez sin pegar: un teclado de celular que pega por su cuenta, un programa que escribe solo…
 
-// Durante un ejercicio con bloqueo no se crean ni se abren otros archivos: por ahí podría entrar código de afuera.
-export function filesLocked() {
+// Durante un ejercicio se pueden crear archivos nuevos (se escriben a mano), pero no abrir otros del equipo:
+// por ahí podría entrar código de afuera.
+export function filesLocked(action = 'external') {
+  if (action === 'create') return false;
   if (!blocks()) return false;
   toast(t('aula.filesLocked'));
   return true;
@@ -641,7 +933,8 @@ function kindOf(userEvent, inserted, deleted) {
 // Cada cambio de un archivo del ejercicio queda en el historial: [ms desde el inicio, archivo, clase, [[desde, hasta, texto]…]].
 export function onEdit(docId, tr, userEvent) {
   if (!active || !tr.docChanged) return;
-  const fileIdx = active.ex.files.findIndex((f) => active.docIds[f.name] === docId);
+  const fileNames = Object.keys(active.docIds);
+  const fileIdx = fileNames.findIndex((name) => active.docIds[name] === docId);
   if (fileIdx < 0) return;
   const h = active.history || (active.history = { events: [], truncated: false });
   if (h.truncated) return;
@@ -681,6 +974,13 @@ function writingStats() {
 }
 
 // En examen, la lista del panel lateral muestra solo los archivos del examen.
+// Carpeta destino para los archivos e imágenes que el alumno agrega durante un ejercicio.
+export function newDocFolder() {
+  return active ? active.folder : '';
+}
+
+export const hiddenAsset = (a) => !!active?.ex.exam && (a.folder || '') !== active.folder;
+
 export function hiddenInList(rec) {
   if (!active?.ex.exam) return false;
   return !Object.values(active.docIds).includes(rec.id);
@@ -714,19 +1014,21 @@ async function editor(existing = null) {
   const all = (await api.allDocs()).sort((a, b) => ((a.folder || '') + '/' + a.name).localeCompare((b.folder || '') + '/' + b.name));
   const ex = existing ? structuredClone(existing) : {
     mp: 'aula', v: 1, id: uid() + Date.now().toString(36), title: '', instructions: '', files: [], tests: [],
-    exam: false, blockPaste: true, showResults: true, salt: uid() + uid(), srcIds: {},
+    media: [], exam: true, blockPaste: true, salt: uid() + uid(), srcIds: {},
   };
   ex.srcIds = ex.srcIds || {};
 
   const title = el('input', { type: 'text', value: ex.title, placeholder: t('aula.ed.titlePh'), maxlength: String(LIMITS.title) });
-  const instr = el('textarea', { rows: '9', placeholder: t('aula.ed.instrPh'), spellcheck: 'true', id: 'aulaInstrInput' });
-  instr.value = ex.instructions;
+  const instr = el('div', { class: 'aula-instr-editor', contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true', 'aria-label': t('aula.ed.instr'), id: 'aulaInstrInput', spellcheck: 'true' });
+  instr.dataset.placeholder = t('aula.ed.instrPh');
+  const { renderMarkdown } = await import('../vendor/markdown.js');
+  instr.innerHTML = renderMarkdown(ex.instructions || '');
   const preview = el('iframe', { class: 'aula-instr-preview', sandbox: 'allow-popups allow-popups-to-escape-sandbox', title: t('aula.fmt.preview'), hidden: true });
   let previewSoon = null;
   const refreshPreview = () => {
     if (preview.hidden) return;
     clearTimeout(previewSoon);
-    previewSoon = setTimeout(async () => { preview.srcdoc = await instructionsPage(instr.value || t('aula.noInstructions')); }, 250);
+    previewSoon = setTimeout(async () => { preview.srcdoc = await instructionsPage(instr.innerHTML || t('aula.noInstructions')); }, 250);
   };
   instr.addEventListener('input', refreshPreview);
   const previewBtn = el('button', { type: 'button', class: 'aula-fmt-btn wide', 'aria-pressed': 'false', text: t('aula.fmt.preview') });
@@ -739,37 +1041,125 @@ async function editor(existing = null) {
   fmtBar.append(el('span', { class: 'grow' }), previewBtn);
 
   // Archivos iniciales: se guarda su contenido al marcarlos.
-  const fileList = el('div', { class: 'aula-files' });
-  const drawFiles = () => {
-    fileList.textContent = '';
-    if (!all.length) { fileList.append(el('p', { class: 'hint', text: t('aula.ed.noDocs') })); return; }
-    for (const d of all) {
-      const chosen = ex.files.find((f) => ex.srcIds[f.name] === d.id);
-      const box = el('input', { type: 'checkbox' });
-      box.checked = !!chosen;
-      box.addEventListener('change', () => {
-        ex.files = ex.files.filter((f) => ex.srcIds[f.name] !== d.id);
-        if (box.checked) {
-          if (ex.files.some((f) => f.name === d.name)) { box.checked = false; toast(t('aula.ed.dupName', { name: d.name })); return; }
-          ex.files.push({ name: d.name, content: d.text });
-          ex.srcIds[d.name] = d.id;
-        }
-        drawFiles();
-      });
-      const row = el('label', { class: 'aula-file' + (chosen ? ' on' : '') }, box,
-        el('span', { class: 'nm', text: (d.folder ? d.folder + '/' : '') + d.name }));
-      if (chosen) {
-        const changed = normText(chosen.content) !== normText(d.text);
-        row.append(el('span', { class: 'st', text: changed ? t('aula.ed.changed') : t('aula.ed.saved') }));
-        if (changed) {
-          const upd = el('button', { type: 'button', class: 'link-btn', text: t('aula.ed.update') });
-          upd.addEventListener('click', (e) => { e.preventDefault(); chosen.content = d.text; drawFiles(); });
-          row.append(upd);
-        }
-      }
-      fileList.append(row);
-    }
+  // Archivos del ejercicio: código en Documentos del espacio; imágenes, audio y video en Imágenes.
+  const codeList = el('div', { class: 'aula-files' });
+  const mediaList = el('div', { class: 'aula-files' });
+  ex.media = ex.media || [];
+  let assets = await api.allAssets();
+  const urls = [];
+  const kb = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+  const label = (x) => (x.folder ? x.folder + '/' : '') + x.name;
+
+  const addCode = (d) => {
+    const same = ex.files.findIndex((f) => f.name === d.name);
+    if (same < 0 && ex.files.length >= LIMITS.files) { toast(t('aula.ed.tooMany', { n: LIMITS.files })); return false; }
+    const f = { name: d.name, content: d.text };
+    if (same < 0) ex.files.push(f); else ex.files[same] = f;
+    ex.srcIds[d.name] = d.id;
+    return true;
   };
+  const addMediaItem = (a) => {
+    const rest = ex.media.filter((m) => m.name !== a.name);
+    if (rest.length >= LIMITS.media) { toast(t('aula.ed.tooMany', { n: LIMITS.media })); return false; }
+    if (rest.reduce((n, m) => n + m.blob.size, a.blob.size) > LIMITS.mediaTotal) { toast(t('aula.ed.mediaTotal', { mb: LIMITS.mediaTotal / 1048576 }), { timeout: 9000 }); return false; }
+    ex.media = [...rest, { name: a.name, type: a.type, blob: a.blob, src: a.id }];
+    return true;
+  };
+
+  const row = (chosen, onToggle, ...children) => {
+    const box = el('input', { type: 'checkbox' });
+    box.checked = chosen;
+    box.addEventListener('change', () => { onToggle(box.checked); drawFiles(); });
+    return el('label', { class: 'aula-file' + (chosen ? ' on' : '') }, box, ...children);
+  };
+  const codeRow = (d) => {
+    const chosen = ex.files.find((f) => f.name === d.name && ex.srcIds[f.name] === d.id);
+    const r = row(!!chosen, (on) => {
+      if (!on) { ex.files = ex.files.filter((f) => f !== chosen); return; }
+      if (ex.files.some((f) => f.name === d.name)) { toast(t('aula.ed.dupName', { name: d.name })); return; }
+      addCode(d);
+    }, el('span', { class: 'nm', text: label(d) }));
+    if (chosen) {
+      const changed = normText(chosen.content) !== normText(d.text);
+      r.append(el('span', { class: 'st', text: changed ? t('aula.ed.changed') : t('aula.ed.saved') }));
+      if (changed) {
+        const upd = el('button', { type: 'button', class: 'link-btn', text: t('aula.ed.update') });
+        upd.addEventListener('click', (e) => { e.preventDefault(); chosen.content = d.text; drawFiles(); });
+        r.append(upd);
+      }
+    }
+    return r;
+  };
+  const thumb = (a) => {
+    if (!/^image\//.test(a.type || '')) return el('span', { class: 'img-media', text: /^audio/.test(a.type) ? '\u266B' : '\u25B6' });
+    const url = URL.createObjectURL(a.blob);
+    urls.push(url);
+    return el('img', { src: url, alt: '' });
+  };
+  function drawFiles() {
+    urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
+    codeList.textContent = '';
+    mediaList.textContent = '';
+    for (const d of all) (/\.svg$/i.test(d.name) ? mediaList : codeList).append(codeRow(d));
+    // Archivos que ya están en el ejercicio aunque su original se haya borrado del editor.
+    for (const f of ex.files.filter((x) => !all.some((d) => d.id === ex.srcIds[x.name] && d.name === x.name))) {
+      codeList.append(row(true, () => { ex.files = ex.files.filter((x) => x !== f); }, el('span', { class: 'nm', text: f.name }), el('span', { class: 'st', text: t('aula.ed.saved') })));
+    }
+    for (const a of assets) {
+      const chosen = ex.media.find((m) => m.src === a.id);
+      mediaList.append(row(!!chosen, (on) => {
+        if (!on) { ex.media = ex.media.filter((m) => m !== chosen); return; }
+        if (ex.media.some((m) => m.name === a.name)) { toast(t('aula.ed.dupName', { name: a.name })); return; }
+        addMediaItem(a);
+      }, thumb(a), el('span', { class: 'nm', text: label(a) }), el('span', { class: 'st', text: kb(a.size) })));
+    }
+    for (const m of ex.media.filter((x) => !assets.some((a) => a.id === x.src))) {
+      mediaList.append(row(true, () => { ex.media = ex.media.filter((x) => x !== m); }, thumb(m), el('span', { class: 'nm', text: m.name }), el('span', { class: 'st', text: kb(m.blob.size) })));
+    }
+    if (!codeList.children.length) codeList.append(el('p', { class: 'hint', text: t('aula.ed.noCode') }));
+    if (!mediaList.children.length) mediaList.append(el('p', { class: 'hint', text: t('aula.ed.noMedia') }));
+  }
+
+  // Archivos del equipo: se agregan al editor (cada uno en su sección) y quedan marcados para el ejercicio.
+  // Van en una carpeta propia para no reemplazar otros con el mismo nombre.
+  const attach = async (files) => {
+    const folder = `${t('aula.ed.folder')}/${cleanFolder(title.value)}`;
+    for (const file of files) {
+      const name = cleanName(file.name);
+      if (isMediaFile(file)) {
+        if (!MEDIA_RE.test(name)) { toast(t('aula.ed.badType', { name })); continue; }
+        const a = await api.addMedia(new File([file], name, { type: api.mediaType(name) }), { folder, given: false });
+        if (a) { assets = await api.allAssets(); addMediaItem(a); }
+        continue;
+      }
+      if (file.size > LIMITS.fileSize) { toast(t('aula.ed.codeTooBig', { name, kb: LIMITS.fileSize / 1000 })); continue; }
+      const text = normText(await file.text());
+      if (/\u0000/.test(text.slice(0, 4000))) { toast(t('file.binary', { name })); continue; }
+      const prev = all.find((d) => d.name === name && (d.folder || '') === folder && d.text === text);
+      const rec = prev ? null : await api.createDoc({ name, content: text, savedContent: text, folder });
+      const d = prev || { id: rec.id, name, folder, text };
+      if (!prev) all.push(d);
+      addCode(d);
+    }
+    drawFiles();
+    api.refreshDocList();
+    api.refreshImages();
+  };
+  const addCodeBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.ed.addCode') });
+  addCodeBtn.addEventListener('click', () => pickFiles('.html,.htm,.css,.js,.mjs,.json,.txt,.md,.svg,.csv,.xml,.php,.py,.java,.sql,.ts,.jsx,.tsx,text/*', true, attach));
+  const addMediaBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.ed.addMedia') });
+  addMediaBtn.addEventListener('click', () => pickFiles('image/*,audio/*,video/*', true, attach));
+  const fileSection = el('div', { class: 'aula-attach' },
+    el('div', { class: 'aula-attach-head' }, el('b', { text: t('side.docs') }), addCodeBtn), codeList,
+    el('div', { class: 'aula-attach-head' }, el('b', { text: t('img.section') }), addMediaBtn), mediaList);
+  fileSection.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); fileSection.classList.add('over'); } });
+  fileSection.addEventListener('dragleave', (e) => { if (!fileSection.contains(e.relatedTarget)) fileSection.classList.remove('over'); });
+  fileSection.addEventListener('drop', (e) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    fileSection.classList.remove('over');
+    attach([...e.dataTransfer.files]);
+  });
   drawFiles();
 
   // Pruebas
@@ -880,30 +1270,21 @@ async function editor(existing = null) {
     ex.tests = []; testResults.clear(); trySummary.textContent = ''; drawTests();
   });
 
-  const blockPaste = el('input', { type: 'checkbox' });
-  blockPaste.checked = ex.blockPaste !== false;
-  const exam = el('input', { type: 'checkbox' });
-  exam.checked = ex.exam;
-  // El examen siempre bloquea el pegado.
-  const syncBlock = () => { if (exam.checked) blockPaste.checked = true; blockPaste.disabled = exam.checked; };
-  exam.addEventListener('change', syncBlock);
-  syncBlock();
-  const showRes = el('input', { type: 'checkbox' });
-  showRes.checked = ex.showResults;
+  const exam = el('input', { type: 'checkbox', checked: true, disabled: true });
+  const blockPaste = el('input', { type: 'checkbox', checked: true, disabled: true });
+  ex.exam = true; ex.blockPaste = true;
 
   const collect = () => {
     ex.title = title.value.trim();
-    ex.instructions = instr.value;
-    ex.exam = exam.checked;
-    ex.blockPaste = blockPaste.checked || exam.checked;
-    ex.showResults = showRes.checked;
+    ex.instructions = instr.innerHTML;
+    ex.exam = true;
+    ex.blockPaste = true;
     // Se descartan las pruebas con campos obligatorios vacíos (en "atributo" el valor es opcional).
     ex.tests = ex.tests.filter((x) => FIELDS[x.type].every((k) => OPTIONAL[x.type]?.includes(k) || String(x[k] ?? '').trim() !== ''));
   };
   const ready = () => {
     collect();
     if (!ex.title) { toast(t('aula.ed.needTitle')); title.focus(); return false; }
-    if (!ex.files.length) { toast(t('aula.ed.needFiles')); return false; }
     return true;
   };
   const store = async () => {
@@ -912,26 +1293,16 @@ async function editor(existing = null) {
     await saveMine(list.slice(0, 100));
   };
 
-  const linkOut = el('div', { class: 'aula-link', hidden: true });
-  const copyLink = el('button', { type: 'button', class: 'btn primary', text: t('aula.ed.copyLink') });
-  copyLink.addEventListener('click', async () => {
-    if (!ready()) return;
-    await store();
-    const link = await exerciseToLink(ex);
-    linkOut.hidden = false;
-    linkOut.textContent = '';
-    const input = el('input', { type: 'text', value: link, readonly: true });
-    input.addEventListener('focus', () => input.select());
-    linkOut.append(input);
-    if (link.length > 12000) linkOut.append(el('p', { class: 'hint warn', text: t('aula.ed.longLink', { n: Math.round(link.length / 1000) }) }));
-    linkOut.scrollIntoView({ block: 'nearest' });
-    try { await navigator.clipboard.writeText(link); toast(t('aula.ed.copied')); } catch { input.focus(); }
-  });
-  const fileBtn = el('button', { type: 'button', class: 'btn', text: t('aula.ed.download') });
+  const fileBtn = el('button', { type: 'button', class: 'btn primary', text: t('aula.ed.export') });
   fileBtn.addEventListener('click', async () => {
     if (!ready()) return;
-    await store();
-    api.downloadBlob(new Blob([JSON.stringify(publicExercise(ex), null, 2)], { type: 'application/json' }), slug(ex.title) + '.mpaula');
+    fileBtn.disabled = true;
+    try {
+      await store();
+      api.downloadBlob(await exerciseFile(ex), slug(ex.title) + '.mpaula');
+      toast(t('aula.ed.exported', { files: ex.files.length, media: ex.media.length }), { timeout: 5000 });
+    } catch (err) { toast(err.message, { timeout: 9000 }); }
+    fileBtn.disabled = false;
   });
   const saveBtn = el('button', { type: 'button', class: 'btn', text: t('ui.save') });
   saveBtn.addEventListener('click', async () => { collect(); if (!ex.title) { toast(t('aula.ed.needTitle')); return; } await store(); toast(t('aula.ed.savedMine')); });
@@ -945,18 +1316,14 @@ async function editor(existing = null) {
         el('div', { class: 'aula-field' }, el('label', { class: 'lbl', for: 'aulaInstrInput', text: t('aula.ed.instr') }), fmtBar, instr,
           el('span', { class: 'hint', text: t('aula.ed.instrHint') }), preview)),
       el('section', {}, el('h3', { text: '2. ' + t('aula.ed.s2') }),
-        el('p', { class: 'hint', text: t('aula.ed.filesHint') }), fileList),
-      el('section', {}, el('h3', { text: '3. ' + t('aula.ed.s3') }),
-        el('p', { class: 'hint', text: t('aula.ed.testsHint') }), testList,
-        el('div', { class: 'row' }, addTest, genBtn, tryBtn, clearBtn),
-        el('p', { class: 'aula-try-line' }, trySummary), el('p', { class: 'hint', text: t('aula.ed.genHint') }), solutionNote),
-      el('section', {}, el('h3', { text: '4. ' + t('aula.ed.s4') }),
-        el('label', { class: 'aula-check' }, blockPaste, el('span', {}, el('b', { text: t('aula.ed.blockPaste') }), el('span', { class: 'hint', text: t('aula.ed.blockPasteHint') }))),
-        el('label', { class: 'aula-check' }, exam, el('span', {}, el('b', { text: t('aula.ed.exam') }), el('span', { class: 'hint', text: t('aula.ed.examHint') }))),
-        el('label', { class: 'aula-check' }, showRes, el('span', {}, el('b', { text: t('aula.ed.showRes') }), el('span', { class: 'hint', text: t('aula.ed.showResHint') })))),
-      el('section', {}, el('h3', { text: '5. ' + t('aula.ed.s5') }),
-        el('p', { class: 'hint', text: t('aula.ed.shareHint') }),
-        el('div', { class: 'row' }, copyLink, fileBtn), linkOut)),
+        el('p', { class: 'hint', text: t('aula.ed.filesHint2') }), fileSection),
+      el('section', { class: 'mas-exam-section' }, el('h3', { text: '3. ' + t('aula.ed.examTitle') }),
+        el('p', { class: 'hint', text: t('aula.ed.examHint') }),
+        el('label', { class: 'aula-check mas-fixed-setting' }, blockPaste, el('span', {}, el('b', { text: t('aula.ed.pasteFixed') }), el('span', { class: 'hint', text: t('aula.ed.always') }))),
+        el('label', { class: 'aula-check mas-fixed-setting' }, exam, el('span', {}, el('b', { text: t('aula.ed.exam') }), el('span', { class: 'hint', text: t('aula.ed.always') })))),
+      el('section', {}, el('h3', { text: '4. ' + t('aula.ed.exportTitle') }),
+        el('p', { class: 'hint', text: t('aula.ed.exportHint') }),
+        el('div', { class: 'row' }, fileBtn))),
     el('div', { class: 'actions' }, saveBtn, closeBtn));
   const close = openModal(box);
   closeBtn.addEventListener('click', async () => { collect(); if (ex.title) await store(); close(); });
@@ -981,7 +1348,7 @@ async function myExercises() {
       myExercises();
     });
     wrap.append(el('div', { class: 'aula-mine-row' },
-      el('div', {}, el('b', { text: ex.title || '—' }), el('span', { class: 'hint', text: t('aula.mine.meta', { files: ex.files.length, tests: ex.tests.length, date: fmtTime(ex.savedAt) }) + (ex.exam ? ' · ' + t('aula.examShort') : '') })),
+      el('div', {}, el('b', { text: ex.title || '—' }), el('span', { class: 'hint', text: t('aula.mine.meta', { files: ex.files.length + (ex.media?.length || 0), date: fmtTime(ex.savedAt) }) })),
       el('div', { class: 'row' }, open, del)));
   }
   const closeBtn = el('button', { class: 'btn primary', text: t('ui.close') });
@@ -992,36 +1359,70 @@ async function myExercises() {
 
 /* ---------------- docente: revisar entregas ---------------- */
 
+async function importTeacherKeyFile(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.mp !== 'aula-teacher-key' || data.v !== 1 || !data.keyId || !data.record?.cipher || !data.record?.salt || !data.record?.iv) throw new Error('Formato de backup no válido.');
+    await db.set(TEACHER_KEY_PREFIX + data.keyId, data.record);
+    toast('Backup de clave del docente importado. Al revisar la primera entrega se solicitará la contraseña.');
+  } catch (err) { toast(err.message || 'No se pudo importar el backup.', { timeout: 8000 }); }
+}
+
 async function parseSubmissions(files) {
   const found = [];
   const bad = [];
   const dec = new TextDecoder();
-  const visit = async (blob, label, depth) => {
-    let entries;
-    try { entries = await readZip(blob); } catch { bad.push(label); return; }
-    const meta = entries.find((e) => e.path.split('/').pop() === 'entrega.json');
-    if (meta) {
-      try {
-        const m = JSON.parse(dec.decode(meta.bytes));
-        if (m.mp !== 'aula-entrega') throw new Error('format');
-        const dir = meta.path.slice(0, meta.path.length - 'entrega.json'.length);
+  for (const file of files) {
+    try {
+      const entries = await readZip(file);
+      const reg = entries.find((e) => e.path.split('/').pop().toLowerCase() === 'register.txt');
+      if (reg) {
+        const text = dec.decode(reg.bytes);
+        const pick = (label) => text.match(new RegExp('^' + label + ':\\s*(.*)$', 'im'))?.[1]?.trim() || '';
+        const studentCode = pick('ID');
+        const student = pick('Nombre');
+        const dateText = pick('Fecha de entrega');
+        const submittedAt = Date.parse(dateText) || file.lastModified || Date.now();
+        if (!studentCode || !student) throw new Error('register.txt no contiene ID y Nombre');
+        const rest = entries.filter((e) => e.path !== reg.path && !e.dir).map((e) => ({ name: cleanName(e.path.split('/').pop()), bytes: e.bytes }));
+        const own = rest.filter((e) => !MEDIA_RE.test(e.name)).map((e) => ({ name: e.name, text: dec.decode(e.bytes) }));
+        const media = rest.filter((e) => MEDIA_RE.test(e.name)).map((e) => new File([e.bytes], e.name, { type: api.mediaType(e.name) }));
+        const title = pick('Assignment') || file.name.replace(/\.zip$/i, '').replace(/[-_]/g, ' ');
+        found.push({
+          meta: { student, studentCode, submittedAt },
+          ex: { id: `${file.name}:${studentCode}`, title },
+          files: own,
+          media,
+          intact: true,
+          source: file.name,
+          originalZip: file,
+        });
+        continue;
+      }
+      // Backward compatibility for earlier Multipad submissions.
+      const encrypted = entries.find((e) => e.path.split('/').pop() === 'entrega.cifrada.json');
+      if (encrypted) {
+        const envelope = JSON.parse(dec.decode(encrypted.bytes));
+        const payload = await decryptSubmission(envelope);
+        const m = payload.meta; const own = payload.files || []; const ex = validate(m.exercise);
+        found.push({ meta: m, ex, files: own, intact: true, source: file.name, originalZip: file });
+        continue;
+      }
+      const legacy = entries.find((e) => e.path.split('/').pop() === 'entrega.json');
+      if (legacy) {
+        const m = JSON.parse(dec.decode(legacy.bytes));
+        const dir = legacy.path.slice(0, legacy.path.length - 'entrega.json'.length);
         const own = (m.files || []).map((name) => {
           const e = entries.find((x) => x.path === dir + name);
           return { name: cleanName(name), text: e ? dec.decode(e.bytes) : '' };
         });
         const ex = validate(m.exercise);
-        const expected = await fingerprint({ ...m, exercise: ex }, own);
-        found.push({ meta: m, ex, files: own, intact: expected === m.fingerprint, source: label });
-      } catch { bad.push(label); }
-      return;
-    }
-    // Descarga de Canvas (o una carpeta comprimida): un .zip con varios .zip adentro.
-    if (depth > 1) { bad.push(label); return; }
-    const inner = entries.filter((e) => /\.zip$/i.test(e.path));
-    if (!inner.length) { bad.push(label); return; }
-    for (const e of inner) await visit(new Blob([e.bytes]), e.path.split('/').pop(), depth + 1);
-  };
-  for (const f of files) await visit(f, f.name, 0);
+        found.push({ meta: m, ex, files: own, intact: true, source: file.name, originalZip: file });
+        continue;
+      }
+      throw new Error('No se encontró register.txt');
+    } catch (err) { bad.push(`${file.name}: ${err.message || 'ZIP no válido'}`); }
+  }
   return { found, bad };
 }
 
@@ -1037,8 +1438,9 @@ async function openSubmission(s) {
       doc = { id: rec.id, name: f.name };
     }
     firstId = firstId || doc.id;
-    if (!htmlId && /\.html?$/i.test(f.name)) htmlId = doc.id;
+    if ((!htmlId && /\.html?$/i.test(f.name)) || /^index\.html?$/i.test(f.name)) htmlId = doc.id;
   }
+  for (const f of s.media || []) await api.addMedia(f, { folder });
   firstId = htmlId || firstId;
   api.refreshDocList();
   if (firstId) await api.showDoc(firstId);
@@ -1052,88 +1454,97 @@ function csv(rows) {
   }).join(',')).join('\r\n');
 }
 
-async function review(initial = null, keep = null) {
-  let subs = keep || [];
+async function review() {
+  // Por defecto no se pide contraseña. Solo si el servidor tiene configurado MULTIPAD_TEACHER_PASSWORD
+  // (responde 401) se solicita una vez.
+  let teacherPassword = '';
+  // Comprobación previa (antes de abrir el panel, para que el aviso de contraseña no tape ni cierre el panel).
+  let firstResult = null;
+  try { firstResult = await cloudRequest('list', {}); }
+  catch (err) {
+    if (err.status === 401) {
+      const pw = await promptModal({
+        title: 'Acceso docente',
+        text: 'El servidor todavía exige contraseña de revisión (la Edge Function desplegada es anterior a 1.8.14 o tiene MULTIPAD_TEACHER_PASSWORD configurado). Escríbela, o vuelve a desplegar la función sin ese secreto.',
+        placeholder: 'Contraseña docente', inputType: 'password', okLabel: 'Continuar',
+      });
+      if (!pw) return;
+      teacherPassword = pw;
+      try { firstResult = await cloudRequest('list', { teacher_password: pw }); }
+      catch (err2) { toast(`No se pudieron cargar las entregas: ${err2.message}`, { timeout: 12000 }); return; }
+    }
+    // Otros errores (red, función no desplegada...) se muestran dentro del panel.
+  }
   const box = el('div', { class: 'modal wide aula-review', role: 'dialog' }, el('h2', { text: t('aula.rev.title') }));
-  const intro = el('p', { class: 'hint', text: t('aula.rev.intro') });
-  const pick = el('button', { type: 'button', class: 'btn primary', text: t('aula.rev.pick') });
-  const exportBtn = el('button', { type: 'button', class: 'btn', text: t('aula.rev.csv'), disabled: true });
-  const drop = el('div', { class: 'aula-drop' }, intro, el('div', { class: 'row' }, pick, exportBtn));
+  const intro = el('p', { class: 'hint', text: 'Las entregas se actualizan automáticamente.' });
+  const refreshBtn = el('button', { type: 'button', class: 'btn primary', text: 'Actualizar entregas' });
+  const drop = el('div', { class: 'aula-drop' }, intro, el('div', { class: 'row' }, refreshBtn));
   const table = el('div', { class: 'aula-table-wrap' });
   const closeBtn = el('button', { type: 'button', class: 'btn', text: t('ui.close') });
   box.append(el('div', { class: 'aula-scroll' }, drop, table), el('div', { class: 'actions' }, closeBtn));
   const close = openModal(box);
-  closeBtn.addEventListener('click', () => close());
+  let timer = null;
+  let closed = false;
+  closeBtn.addEventListener('click', () => { closed = true; if (timer) clearInterval(timer); close(); });
 
-  const draw = () => {
+  const draw = (subs) => {
     table.textContent = '';
-    exportBtn.disabled = !subs.length;
-    if (!subs.length) return;
-    const oneExercise = subs.every((x) => x.ex.id === subs[0].ex.id);
-    const head = ['aula.rev.student', oneExercise ? null : 'aula.rev.exercise', 'aula.rev.when', 'aula.rev.tests', 'aula.rev.time', 'aula.rev.hand', 'aula.rev.pastes', 'aula.rev.leaves', 'aula.rev.check', ''].filter((k) => k !== null);
-    const tbl = el('table', { class: 'aula-table' }, el('thead', {}, el('tr', {}, ...head.map((k) => el('th', { text: k ? t(k) : '' })))));
+    if (!subs.length) { table.append(el('p', { class: 'hint', text: 'Todavía no hay entregas.' })); return; }
+    const tbl = el('table', { class: 'aula-table' },
+      el('thead', {}, el('tr', {},
+        el('th', { text: 'ID' }), el('th', { text: 'Student Name' }),
+        el('th', { text: 'Date' }), el('th', { text: 'File' }), el('th', { text: 'Acciones' }))));
     const tb = el('tbody');
-    subs.sort((a, b) => a.meta.student.localeCompare(b.meta.student));
-    for (const s of subs) {
-      const m = s.meta;
-      const total = s.recheck ? s.recheck.length : m.tests?.total || 0;
-      const passed = s.recheck ? score(s.recheck) : m.tests?.passed || 0;
-      const openBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.rev.open') });
-      openBtn.addEventListener('click', async () => { const folder = await openSubmission(s); close(); toast(t('aula.rev.opened', { folder })); });
-      const reBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.rev.recheck') });
-      const playBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.rev.replay') });
-      const cmpBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.rev.compare') });
-      cmpBtn.addEventListener('click', async () => {
-        const sol = await solutionFor(s.ex);
-        if (!sol) { toast(t('aula.rev.noSolution'), { timeout: 9000 }); return; }
-        compare(s, sol, () => review(null, subs));
+    for (const sub of subs) {
+      const downloadBtn = el('button', { type: 'button', class: 'btn sm', text: 'Descargar ZIP' });
+      const openBtn = el('button', { type: 'button', class: 'btn sm', text: 'Abrir archivos' });
+      const getZip = async () => {
+        downloadBtn.disabled = true; openBtn.disabled = true;
+        try { return await cloudDownload(sub.id, teacherPassword); }
+        finally { downloadBtn.disabled = false; openBtn.disabled = false; }
+      };
+      downloadBtn.addEventListener('click', async () => {
+        try { const blob = await getZip(); api.downloadBlob(blob, sub.file_name || 'entrega.zip'); }
+        catch (err) { toast(err.message || 'No se pudo descargar la entrega.', { timeout: 9000 }); }
       });
-      playBtn.addEventListener('click', () => replay(s, () => review(null, subs)));
-      const w = m.writing;
-      const pastes = w ? w.pastesBlocked : m.exam?.pastesBlocked;
-      reBtn.addEventListener('click', async () => { reBtn.disabled = true; reBtn.textContent = t('aula.checking'); s.recheck = await runTests(s.files, s.ex.tests); draw(); });
+      openBtn.addEventListener('click', async () => {
+        try {
+          const blob = await getZip();
+          const file = new File([blob], sub.file_name || 'entrega.zip', { type: 'application/zip', lastModified: Date.parse(sub.submitted_at) || Date.now() });
+          const parsed = await parseSubmissions([file]);
+          if (!parsed.found.length) throw new Error(parsed.bad.join('; ') || 'El ZIP no contiene un register.txt válido.');
+          await openSubmission(parsed.found[0]);
+          if (timer) clearInterval(timer); closed = true; close();
+          toast('Archivos de la entrega abiertos en Multipad.');
+        } catch (err) { toast(err.message || 'No se pudo abrir la entrega.', { timeout: 9000 }); }
+      });
       tb.append(el('tr', {},
-        el('td', {}, el('b', { text: m.student })),
-        oneExercise ? null : el('td', { text: s.ex.title }),
-        el('td', { text: fmtTime(m.submittedAt) }),
-        el('td', { class: total && passed === total ? 'ok' : '', text: total ? `${passed}/${total}` + (s.recheck ? ' ↻' : '') : '—' }),
-        el('td', { text: t('aula.minutes', { n: m.activeMinutes ?? 0 }) }),
-        el('td', { class: w ? (w.handPct < 90 || w.bulkEvents ? 'warn' : 'ok') : '', text: w ? `${w.handPct}%` + (w.bulkEvents ? ` · ${t('aula.rev.blocks', { n: w.bulkEvents })}` : '') : '—' }),
-        el('td', { class: pastes ? 'warn' : '', text: pastes == null ? '—' : String(pastes) }),
-        el('td', { class: m.exam?.leaves ? 'warn' : '', text: m.exam ? `${m.exam.leaves} (${Math.round((m.exam.awaySeconds || 0) / 60)} min)` : '—' }),
-        el('td', { class: s.intact ? 'ok' : 'warn', text: s.intact ? t('aula.rev.intact') : t('aula.rev.altered') }),
-        el('td', { class: 'acts' }, openBtn, playBtn, cmpBtn, reBtn)));
+        el('td', { text: sub.student_id || '—' }),
+        el('td', { text: sub.student_name || '—' }),
+        el('td', { text: fmtTime(Date.parse(sub.created_at || sub.submitted_at)), title: `ZIP creado en el dispositivo del alumno: ${fmtTime(Date.parse(sub.submitted_at))}` }),
+        el('td', { text: sub.file_name || 'entrega.zip' }),
+        el('td', { class: 'acts' }, downloadBtn, openBtn)));
     }
-    tbl.append(tb);
-    table.append(tbl, el('p', { class: 'hint', text: t('aula.rev.legend') }));
+    tbl.append(tb); table.append(tbl);
   };
 
-  const load = async (files) => {
-    intro.textContent = t('aula.checking');
-    const { found, bad } = await parseSubmissions(files);
-    for (const s of found) {
-      const i = subs.findIndex((x) => x.meta.student === s.meta.student && x.ex.id === s.ex.id);
-      if (i >= 0) { if ((s.meta.submittedAt || 0) >= (subs[i].meta.submittedAt || 0)) subs[i] = s; } else subs.push(s);
-    }
-    intro.textContent = t('aula.rev.loaded', { n: subs.length }) + (bad.length ? ' ' + t('aula.rev.bad', { list: bad.slice(0, 5).join(', ') + (bad.length > 5 ? '…' : '') }) : '');
-    draw();
+  const refresh = async (quiet = false) => {
+    if (closed) return;
+    if (!quiet) { refreshBtn.disabled = true; intro.textContent = 'Consultando…'; }
+    try {
+      const result = await cloudRequest('list', teacherPassword ? { teacher_password: teacherPassword } : {});
+      draw(Array.isArray(result.submissions) ? result.submissions : []);
+      intro.textContent = `${result.submissions?.length || 0} entrega(s) · se actualiza cada 15 segundos.`;
+    } catch (err) {
+      intro.textContent = `No se pudieron cargar las entregas: ${err.message}`;
+    } finally { refreshBtn.disabled = false; }
   };
-  pick.addEventListener('click', () => pickFiles('.zip,application/zip', true, load));
-  box.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
-  box.addEventListener('dragleave', () => drop.classList.remove('over'));
-  box.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); const f = [...e.dataTransfer.files].filter((x) => /\.zip$/i.test(x.name)); if (f.length) load(f); });
-  exportBtn.addEventListener('click', () => {
-    const rows = [[t('aula.rev.student'), t('aula.rev.exercise'), t('aula.rev.when'), t('aula.rev.passed'), t('aula.rev.total'), t('aula.rev.time'), t('aula.rev.hand'), t('aula.rev.leaves'), t('aula.rev.away'), t('aula.rev.pastes'), t('aula.rev.check')]];
-    for (const s of subs) {
-      const m = s.meta;
-      rows.push([m.student, s.ex.title, new Date(m.submittedAt).toISOString(), s.recheck ? score(s.recheck) : m.tests?.passed ?? '', s.recheck ? s.recheck.length : m.tests?.total ?? '',
-        m.activeMinutes ?? '', m.writing ? m.writing.handPct : '', m.exam?.leaves ?? '', m.exam ? Math.round((m.exam.awaySeconds || 0) / 60) : '',
-        m.writing ? m.writing.pastesBlocked : m.exam?.pastesBlocked ?? '', s.intact ? t('aula.rev.intact') : t('aula.rev.altered')]);
-    }
-    api.downloadBlob(new Blob(['﻿' + csv(rows)], { type: 'text/csv' }), 'entregas-' + slug(subs[0]?.ex.title) + '.csv');
-  });
-  if (initial) load(initial);
-  else if (subs.length) { intro.textContent = t('aula.rev.loaded', { n: subs.length }); draw(); }
+  refreshBtn.addEventListener('click', () => refresh(false));
+  if (firstResult) {
+    draw(Array.isArray(firstResult.submissions) ? firstResult.submissions : []);
+    intro.textContent = `${firstResult.submissions?.length || 0} entrega(s) · se actualiza cada 15 segundos.`;
+  } else await refresh(false);
+  timer = setInterval(() => refresh(true), 15000);
 }
 
 /* ---------------- docente: comparar con la solución ---------------- */
@@ -1341,7 +1752,15 @@ function replay(s, back) {
 /* ---------------- menú e inicio ---------------- */
 
 export function menuItems() {
-  const items = [
+  // Una sesión activa presenta exclusivamente las acciones del alumno.
+  if (active) return [
+    { title: t('aula.menu.student') },
+    { label: t('aula.instructions'), action: () => openDrawer('instructions') },
+    { label: t('aula.submit'), action: () => submit() },
+    { label: t('aula.changeName'), action: () => changeName() },
+    { label: t('aula.leave'), action: () => leaveExercise() },
+  ];
+  return [
     { title: t('aula.menu.teacher') },
     { label: t('aula.menu.create'), action: () => editor() },
     { label: t('aula.menu.mine'), action: () => myExercises() },
@@ -1350,21 +1769,11 @@ export function menuItems() {
     { title: t('aula.menu.student') },
     { label: t('aula.menu.open'), action: () => pickFiles('.mpaula,application/json', false, (f) => openExerciseFile(f[0])) },
   ];
-  if (active) {
-    items.push(
-      { label: t('aula.instructions'), action: () => openDrawer('instructions') },
-      { label: t('aula.check'), action: () => check() },
-      { label: t('aula.submit'), action: () => submit() },
-      { label: t('aula.changeName'), action: () => changeName() },
-      { label: t('aula.leave'), action: () => leaveExercise() },
-    );
-  }
-  return items;
 }
 
 async function changeName() {
-  const name = await askName(true);
-  if (name && active) { active.name = name; await saveActive(); renderBar(); }
+  const identity = await askStudentIdentity(true);
+  if (identity && active) { active.name = identity.name; active.studentCode = identity.code; await saveActive(); renderBar(); }
 }
 
 export async function initAula(a) {
@@ -1375,7 +1784,7 @@ export async function initAula(a) {
   }
 
   $('#aulaBtnInstr').addEventListener('click', () => toggleDrawer('instructions'));
-  $('#aulaBtnCheck').addEventListener('click', () => check());
+  $('#aulaBtnCheck').hidden = true;
   $('#aulaBtnSubmit').addEventListener('click', () => submit());
   $('#aulaDrawerClose').addEventListener('click', () => closeDrawer());
   $('#aulaStudent').addEventListener('click', () => changeName());

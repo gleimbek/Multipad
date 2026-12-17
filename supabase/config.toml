@@ -1,0 +1,4 @@
+[functions.multipad-submissions]
+# La app usa una publishable key y la función protege las operaciones docentes
+# mediante MULTIPAD_TEACHER_PASSWORD. La función valida permisos por acción.
+verify_jwt = false

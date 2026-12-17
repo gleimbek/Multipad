@@ -3,26 +3,48 @@ const DB_NAME = 'multipad';
 const DB_VERSION = 2;
 let dbPromise = null;
 
-function openDB() {
-  if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
-        if (!db.objectStoreNames.contains('assets')) db.createObjectStore('assets', { keyPath: 'id' });
-      };
-      req.onsuccess = () => {
-        // Si otra ventana abre una versión nueva de la base, esta cede la conexión.
-        req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
-        resolve(req.result);
-      };
-      req.onerror = () => reject(req.error);
-    });
+const STORES = { docs: { keyPath: 'id' }, kv: undefined, assets: { keyPath: 'id' } };
+
+// version sin valor = abrir la base con la versión que ya tenga en este navegador.
+function openAt(version) {
+  return new Promise((resolve, reject) => {
+    const req = version ? indexedDB.open(DB_NAME, version) : indexedDB.open(DB_NAME);
+    req.onupgradeneeded = () => {
+      for (const [name, opts] of Object.entries(STORES)) {
+        if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, opts);
+      }
+    };
+    req.onsuccess = () => {
+      // Si otra ventana abre una versión nueva de la base, esta cede la conexión.
+      req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+      resolve(req.result);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+// Otra compilación de Multipad en la misma dirección pudo dejar la base en una versión mayor.
+// En ese caso se usa tal como está, sin borrar nada, y solo se crean los almacenes que falten.
+async function openAny() {
+  try {
+    return await openAt(DB_VERSION);
+  } catch (err) {
+    if (err?.name !== 'VersionError') throw err;
   }
+  const db = await openAt();
+  if (Object.keys(STORES).every((name) => db.objectStoreNames.contains(name))) return db;
+  const next = db.version + 1;
+  db.close();
+  return openAt(next);
+}
+
+function openDB() {
+  if (!dbPromise) dbPromise = openAny().catch((err) => { dbPromise = null; throw err; });
   return dbPromise;
 }
+
+// Un documento guardado por otra versión puede no traer texto.
+const withText = (doc) => (doc && typeof doc.content !== 'string' ? { ...doc, content: '' } : doc);
 
 async function run(store, mode, fn) {
   const db = await openDB();
@@ -36,8 +58,8 @@ async function run(store, mode, fn) {
 }
 
 export const db = {
-  getDoc: (id) => run('docs', 'readonly', (s) => s.get(id)),
-  allDocs: () => run('docs', 'readonly', (s) => s.getAll()),
+  getDoc: async (id) => withText(await run('docs', 'readonly', (s) => s.get(id))),
+  allDocs: async () => (await run('docs', 'readonly', (s) => s.getAll())).map(withText),
   deleteDoc: (id) => run('docs', 'readwrite', (s) => { s.delete(id); }),
   async putDoc(doc) {
     try {
@@ -52,11 +74,14 @@ export const db = {
       }
     }
   },
-  // Imágenes del espacio de trabajo: {id, name, type, blob, size, updated}
+  // Imágenes, audio y video: {id, name, type, blob, size, updated, folder, given}. given = lo incluyó el docente.
   getAsset: (id) => run('assets', 'readonly', (s) => s.get(id)),
   allAssets: () => run('assets', 'readonly', (s) => s.getAll()),
   putAsset: (asset) => run('assets', 'readwrite', (s) => { s.put(asset); }),
   deleteAsset: (id) => run('assets', 'readwrite', (s) => { s.delete(id); }),
+  deleteKey: (key) => run('kv', 'readwrite', (s) => { s.delete(key); }),
+  clearDocs: () => run('docs', 'readwrite', (s) => { s.clear(); }),
+  clearAssets: () => run('assets', 'readwrite', (s) => { s.clear(); }),
   get: (key) => run('kv', 'readonly', (s) => s.get(key)),
   set: (key, value) => run('kv', 'readwrite', (s) => { s.put(value, key); }),
 };

@@ -8,12 +8,13 @@
   <style>
     html, body { margin: 0; height: 100%; background: #0b1020; font: 13px system-ui, sans-serif; color: #8592b0; }
     iframe { border: 0; width: 100%; height: 100%; display: block; background: #fff; }
+    [hidden] { display: none !important; }
     #wait { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 20px; }
   </style>
 </head>
 <body>
   <div id="wait"></div>
-  <iframe id="frame" sandbox="allow-scripts allow-modals allow-forms allow-popups" hidden></iframe>
+  <iframe id="frame" sandbox="allow-scripts allow-modals allow-forms allow-popups allow-popups-to-escape-sandbox" allow="autoplay; fullscreen" hidden></iframe>
   <script>
     // Ventana que solo muestra la vista previa. Recibe el contenido desde la ventana del editor
     // por BroadcastChannel; se puede mover a otra pantalla.
@@ -32,7 +33,16 @@
     const bc = new BroadcastChannel('multipad-preview');
     bc.onmessage = (e) => {
       const m = e.data;
-      if (!m || m.wid !== wid || m.type !== 'render') return;
+      if (!m || m.wid !== wid) return;
+      if (m.type === 'clear' || m.type === 'close') {
+        frame.removeAttribute('srcdoc');
+        frame.hidden = true;
+        document.getElementById('wait').hidden = false;
+        document.title = 'Multipad · ' + TEXTS[lang][1];
+        if (m.type === 'close') window.close();
+        return;
+      }
+      if (m.type !== 'render') return;
       document.getElementById('wait').hidden = true;
       frame.hidden = false;
       frame.srcdoc = m.html;
@@ -40,6 +50,8 @@
     };
     window.addEventListener('message', (e) => {
       if (e.source !== frame.contentWindow || !e.data || !e.data.__multipad) return;
+      if (e.data.nav != null) { bc.postMessage({ type: 'nav', wid, href: String(e.data.nav) }); return; }
+      if (e.data.back || e.data.reload) { bc.postMessage({ type: e.data.back ? 'back' : 'reload', wid }); return; }
       bc.postMessage({ type: 'console', wid, level: e.data.level, args: e.data.args });
     });
     bc.postMessage({ type: 'need', wid });
