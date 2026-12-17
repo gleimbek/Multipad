@@ -155,6 +155,17 @@ const acExt = () => (settings.autocomplete ? CM.autocompletion() : []);
 let lastAppliedLang = null;
 let lastAppliedTheme = null;
 
+// El mismo lugar del menú sirve para los dos: con un ejercicio abierto se llama Alumno y siempre se ve;
+// sin ejercicio es Aula, y solo aparece si se activan las herramientas para docentes.
+const aulaMenuKey = () => (aula.inExercise() ? 'aula.menu.student' : 'menu.aula');
+const aulaMenuVisible = () => aula.inExercise() || settings.teacherTools;
+function syncAulaMenu() {
+  const btn = $('.menu-btn[data-menu="aula"]');
+  btn.dataset.i18n = aulaMenuKey();
+  btn.textContent = t(aulaMenuKey());
+  btn.hidden = !aulaMenuVisible();
+}
+
 function applySettings() {
   const theme = resolvedTheme();
   document.documentElement.dataset.theme = theme;
@@ -185,8 +196,7 @@ function applySettings() {
   const showKeys = settings.mobileKeys === 'on' || (settings.mobileKeys === 'auto' && isTouch());
   $('#mobileKeys').hidden = !showKeys;
   $('#btnUiLang').textContent = getLang().toUpperCase();
-  // El menú Aula (crear ejercicios, revisar entregas) solo aparece si se activan las herramientas para docentes.
-  $('.menu-btn[data-menu="aula"]').hidden = !settings.teacherTools;
+  syncAulaMenu();
   if (langChanged && layout) { renderPanes(); renderWinLabel(); refreshDocList(); renderTree(); aula.aulaRefresh(); }
   if (lastAppliedTheme && lastAppliedTheme !== theme) runner?.rethemeIfNeeded();
   lastAppliedLang = settings.uiLang;
@@ -2597,8 +2607,8 @@ $('#btnMenu').addEventListener('click', () => {
   const btn = $('#btnMenu');
   if (openMenuBtn === btn) { closeMenu(); return; }
   const r = btn.getBoundingClientRect();
-  showMenu(MENU_ORDER.filter((key) => key !== 'aula' || settings.teacherTools).map((key) => ({
-    label: t('menu.' + key) + '  ›',
+  showMenu(MENU_ORDER.filter((key) => key !== 'aula' || aulaMenuVisible()).map((key) => ({
+    label: t(key === 'aula' ? aulaMenuKey() : 'menu.' + key) + '  ›',
     action: () => setTimeout(() => showMenu(MENUS[key](), { x: r.left, y: r.bottom + 2 }), 0),
   })), { x: r.left, y: r.bottom + 2 }, btn);
 });
@@ -2866,6 +2876,7 @@ async function start() {
     buildPage: (host, files) => runner.buildPage(host, files),
     closeRunPanel: () => runner?.close(),
     resetRunPanel: () => runner?.reset(),
+    syncMenu: () => syncAulaMenu(),
     allAssets: () => db.allAssets(),
     addMedia: (file, opts) => addImage(file, { quiet: true, ...opts }),
     refreshImages: () => refreshImages(),
