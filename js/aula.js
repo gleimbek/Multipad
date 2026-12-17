@@ -542,6 +542,7 @@ function mediaPath(name, files) {
 function renderBar() {
   const bar = $('#aulaBar');
   bar.hidden = !active;
+  api.syncMenu();
   document.body.classList.toggle('aula-exam', !!active?.ex.exam);
   if (!active) { closeDrawer(); api.onLayout(); return; }
   $('#aulaTitle').textContent = active.ex.title;
@@ -682,11 +683,13 @@ async function check({ quiet = false } = {}) {
 
 // Documentos e imágenes que no son del ejercicio. Al entregar también se borran, así que antes se ofrece bajarlos.
 // Sin ejercicio activo, es todo lo que hay en el editor (lo usa Archivo → Cerrar todo).
-export async function otherWork() {
-  const ids = new Set(Object.values(active?.docIds || {}));
-  const docs = (await api.allDocs()).filter((d) => (!active || (d.folder || '') !== active.folder) && !ids.has(d.id)
+// everything = true también cuenta lo del ejercicio (al salir sin entregar).
+export async function otherWork(everything = false) {
+  const own = everything ? null : active;
+  const ids = new Set(Object.values(own?.docIds || {}));
+  const docs = (await api.allDocs()).filter((d) => (!own || (d.folder || '') !== own.folder) && !ids.has(d.id)
     && d.text.trim() && !(d.name === t('welcome.name') && d.text === t('welcome.doc')));
-  const media = (await api.allAssets()).filter((a) => !active || (a.folder || '') !== active.folder);
+  const media = (await api.allAssets()).filter((a) => !own || (a.folder || '') !== own.folder);
   return { docs, media, n: docs.length + media.length };
 }
 
@@ -819,22 +822,21 @@ function fingerprint(meta, files) {
   return sha256(JSON.stringify(parts));
 }
 
+// Salir limpia el editor igual que entregar. Aquí el trabajo no llegó al docente, así que antes se ofrece una copia.
 async function leaveExercise() {
-  if (!active) return;
-  const ok = await confirmModal({ title: t('aula.leaveTitle'), text: t('aula.leaveText', { folder: active.folder }), buttons: [t('ui.cancel'), t('aula.leaveOk')] });
-  if (!ok) return;
-  // Se cierra todo lo del ejercicio (pestañas, vista previa, barra) y el editor vuelve a su modo normal.
-  // Los archivos quedan guardados en su carpeta.
-  const folder = active.folder;
-  const keepTabs = (await api.allDocs()).filter((d) => (d.folder || '') !== folder).map((d) => d.id);
-  api.closeTabsExcept(keepTabs);
-  api.resetRunPanel?.();
-  api.closeRunPanel?.();
-  active = null;
-  pendingSubmit = null;
-  await saveActive();
-  api.refreshDocList();
-  renderBar();
+  if (!active || submitting) return;
+  for (;;) {
+    const work = await otherWork(true);
+    const choice = await confirmModal({
+      title: t('aula.leaveTitle'),
+      text: t('aula.leaveText', { title: active.ex.title, n: work.n }),
+      buttons: work.n ? [t('ui.cancel'), t('closeAll.backup'), t('aula.leaveOk')] : [t('ui.cancel'), t('aula.leaveOk')],
+    });
+    if (!choice) return;
+    if (!work.n || choice === 2) break;
+    await downloadOtherWork(work);
+  }
+  await api.wipeWorkspace(t('aula.left'), { hideClassroom: true });
 }
 
 /* ---------------- bloqueo de pegado e historial de escritura ---------------- */
@@ -1759,7 +1761,6 @@ function replay(s, back) {
 export function menuItems() {
   // Una sesión activa presenta exclusivamente las acciones del alumno.
   if (active) return [
-    { title: t('aula.menu.student') },
     { label: t('aula.instructions'), action: () => openDrawer('instructions') },
     { label: t('aula.submit'), action: () => submit() },
     { label: t('aula.changeName'), action: () => changeName() },

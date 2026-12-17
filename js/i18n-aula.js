@@ -874,4 +874,29 @@ Object.assign(fr, {
   "aula.teacherOn": "Outils enseignant activés : le menu Classe est en haut, à côté d'Aide. Ils se masquent quand vous fermez Multipad."
 });
 
+// Versión 1.9.3: salir del ejercicio también vacía el editor.
+Object.assign(es, {
+  "aula.leaveText": "\"{title}\" no se ha entregado. Al salir, Multipad se vacía: se borran {n} archivo(s) del editor, incluido tu trabajo. Si quieres conservarlo, descarga una copia antes.",
+  "aula.leaveOk": "Salir y borrar",
+  "aula.left": "Saliste del ejercicio sin entregarlo. El editor quedó vacío."
+});
+
+Object.assign(en, {
+  "aula.leaveText": "\"{title}\" has not been submitted. When you leave, Multipad is cleared: {n} file(s) are deleted from the editor, including your work. To keep it, download a copy first.",
+  "aula.leaveOk": "Leave and delete",
+  "aula.left": "You left the exercise without submitting it. The editor is empty."
+});
+
+Object.assign(pt, {
+  "aula.leaveText": "\"{title}\" não foi entregue. Ao sair, o Multipad é esvaziado: {n} arquivo(s) são apagados do editor, incluindo seu trabalho. Se quiser guardá-lo, baixe uma cópia antes.",
+  "aula.leaveOk": "Sair e apagar",
+  "aula.left": "Você saiu do exercício sem entregar. O editor ficou vazio."
+});
+
+Object.assign(fr, {
+  "aula.leaveText": "\"{title}\" n'a pas été rendu. En quittant, Multipad est vidé : {n} fichier(s) sont supprimés de l'éditeur, y compris votre travail. Pour le garder, téléchargez d'abord une copie.",
+  "aula.leaveOk": "Quitter et supprimer",
+  "aula.left": "Vous avez quitté l'exercice sans le rendre. L'éditeur est vide."
+});
+
 export default { es, en, pt, fr };
