@@ -24,6 +24,7 @@ const OPTIONAL = { attr: ['value'], source: ['n'] };
 const LIMITS = { title: 200, instructions: 50000, files: 60, media: 60, mediaTotal: 60 * 1024 * 1024, zipTotal: 14.5 * 1024 * 1024, fileName: 100, fileSize: 500000, tests: 60, field: 2000 };
 const HASH_KEY = 'aula=';
 const ACTIVE_KEY = 'aula:active';
+const OPEN_KEY = 'multipad:exercise'; // en sessionStorage: id del ejercicio abierto en esta ventana
 const MINE_KEY = 'aula:mine';
 const NAME_KEY = 'aula:name';
 const CODE_KEY = 'aula:student-code';
@@ -41,6 +42,7 @@ const newSubmissionId = () => {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 };
 let submitting = false;
+export let pausedDocs = []; // archivos de un ejercicio sin entregar que no se reanudó al abrir
 let pendingSubmit = null; // intento de entrega en curso (ID estable para reintentos)
 let active = null; // { ex, folder, docIds: {name: id}, name, startedAt, activeMs, events: [], lastResults, submittedAt }
 let lastCopy = null; // { text, docId }: lo último que se copió desde un editor de Multipad
@@ -395,6 +397,7 @@ const score = (results) => results.filter((r) => r.ok).length;
 /* ---------------- alumno: abrir un ejercicio ---------------- */
 
 async function saveActive() {
+  if (active) sessionStorage.setItem(OPEN_KEY, active.ex.id); else sessionStorage.removeItem(OPEN_KEY);
   clearTimeout(saveSoon);
   saveSoon = null;
   if (active) await db.set(ACTIVE_KEY, active); else await db.set(ACTIVE_KEY, null);
@@ -636,6 +639,7 @@ async function openDrawer(tab = drawerTab) {
       body.append(el('p', { class: 'aula-hint', text: active.ex.showResults ? t('aula.hintCheck', { n: active.ex.tests.length }) : t('aula.hintHidden') }));
     }
     if (active.ex.blockPaste) body.append(el('p', { class: 'aula-hint', text: t('aula.hintBlock') }));
+    body.append(el('p', { class: 'aula-hint', text: t('aula.hintResume') }));
   } else {
     $('#aulaDrawerTitle').textContent = t('aula.results');
     if (!active.ex.tests.length) body.append(el('p', { class: 'aula-hint', text: t('aula.noTests') }));
@@ -801,6 +805,7 @@ export function dropSession() {
   saveSoon = null;
   active = null;
   pendingSubmit = null;
+  sessionStorage.removeItem(OPEN_KEY);
 }
 
 // Huella de la entrega: detecta cambios hechos a mano en el .zip. No es una firma: quien conozca
@@ -1778,7 +1783,13 @@ async function changeName() {
 
 export async function initAula(a) {
   api = a;
+  // Al abrir Multipad no se reanuda ningún ejercicio. La sesión queda guardada y continúa cuando el alumno
+  // vuelve a abrir el mismo .mpaula. Si solo se recargó la página, el ejercicio sigue donde estaba.
   active = (await db.get(ACTIVE_KEY)) || null;
+  if (active && active.ex?.id !== sessionStorage.getItem(OPEN_KEY)) {
+    pausedDocs = Object.values(active.docIds || {});
+    active = null;
+  }
   if (active) {
     try { active.ex = validate(active.ex); } catch { active = null; }
   }

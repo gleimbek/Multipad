@@ -82,13 +82,19 @@ const DEFAULTS = {
   lint: true, uiLang: detectBrowserLang(), judgeUrl: 'https://ce.judge0.com', judgeKey: '', teacherTools: false,
 };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+// El menú Aula solo dura mientras la ventana está abierta: Multipad siempre arranca como editor normal.
+// sessionStorage sobrevive a recargar la página, pero no a cerrarla y volver a abrir.
+const TEACHER_KEY = 'multipad:teacher';
+settings.teacherTools = sessionStorage.getItem(TEACHER_KEY) === '1';
 setLang(settings.uiLang);
 
 const bc = new BroadcastChannel('multipad');
 
 function saveSettings() {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  bc.postMessage({ type: 'settings', settings, from: WID });
+  const { teacherTools, ...shared } = settings;
+  if (teacherTools) sessionStorage.setItem(TEACHER_KEY, '1'); else sessionStorage.removeItem(TEACHER_KEY);
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(shared));
+  bc.postMessage({ type: 'settings', settings: shared, from: WID });
   applySettings();
 }
 
@@ -1973,7 +1979,7 @@ function toggleSidebar(force) {
 async function wipeWorkspace(notice, { hideClassroom = false } = {}) {
   if (hideClassroom && settings.teacherTools) { settings.teacherTools = false; saveSettings(); }
   stopSaving();
-  bc.postMessage({ type: 'wipe', from: WID });
+  bc.postMessage({ type: 'wipe', hideClassroom, from: WID });
   await new Promise((r) => setTimeout(r, 400)); // lo que otra ventana estuviera guardando termina antes de borrar
   await db.clearDocs();
   await db.clearAssets();
@@ -2182,6 +2188,7 @@ bc.addEventListener('message', async (e) => {
     case 'wipe':
       // Otra ventana entregó el ejercicio: esta se cierra y, si el navegador no lo permite, arranca vacía.
       stopSaving();
+      if (m.hideClassroom) sessionStorage.removeItem(TEACHER_KEY);
       window.close();
       setTimeout(() => restart(), 1500);
       break;
@@ -2870,6 +2877,15 @@ async function start() {
     showMenu: (items, pos, btn) => showMenu(items, pos, btn),
     onLayout: () => { for (const v of allViews()) v.requestMeasure(); },
   });
+
+  // Las pestañas de un ejercicio en pausa no se abren solas; los archivos siguen en Documentos del espacio.
+  if (aula.pausedDocs.length) {
+    for (const p of layout.panes) {
+      p.tabs = p.tabs.filter((id) => !aula.pausedDocs.includes(id));
+      if (!p.tabs.includes(p.active)) p.active = p.tabs[0] || null;
+    }
+    layout.run.open = false;
+  }
 
   syncViewport();
   applySettings();

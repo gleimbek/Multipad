@@ -853,4 +853,25 @@ Object.assign(fr, {
   "closeAll.inExercise": "Un exercice est ouvert. Rendez-le ou quittez-le avant de tout fermer, pour ne pas perdre votre travail."
 });
 
+// Versión 1.9.2: arranque siempre como editor normal.
+Object.assign(es, {
+  "aula.hintResume": "Si cierras Multipad antes de entregar, abre otra vez el archivo .mpaula para continuar donde ibas.",
+  "aula.teacherOn": "Herramientas para docentes activadas: el menú Aula está arriba, junto a Ayuda. Se ocultan al cerrar Multipad."
+});
+
+Object.assign(en, {
+  "aula.hintResume": "If you close Multipad before submitting, open the .mpaula file again to continue where you left off.",
+  "aula.teacherOn": "Teacher tools are on: the Classroom menu is at the top, next to Help. They turn off when you close Multipad."
+});
+
+Object.assign(pt, {
+  "aula.hintResume": "Se você fechar o Multipad antes de entregar, abra o arquivo .mpaula de novo para continuar de onde parou.",
+  "aula.teacherOn": "Ferramentas para professores ativadas: o menu Sala de aula fica no alto, ao lado de Ajuda. Elas se ocultam ao fechar o Multipad."
+});
+
+Object.assign(fr, {
+  "aula.hintResume": "Si vous fermez Multipad avant de rendre, rouvrez le fichier .mpaula pour reprendre où vous en étiez.",
+  "aula.teacherOn": "Outils enseignant activés : le menu Classe est en haut, à côté d'Aide. Ils se masquent quand vous fermez Multipad."
+});
+
 export default { es, en, pt, fr };
