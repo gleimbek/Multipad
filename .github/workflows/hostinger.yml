@@ -1,0 +1,31 @@
+# Publica el editor en Hostinger (multipad.leimbekwebstudio.com/app) cada vez que cambia main.
+# Solo sube los archivos de la app web y solo los que cambiaron.
+# Necesita los secretos FTP_SERVER, FTP_USERNAME y FTP_PASSWORD (Settings → Secrets and variables → Actions).
+name: Publicar en Hostinger
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: hostinger-app
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archivos de la app web
+        run: |
+          mkdir web
+          cp -r index.html preview.html manifest.webmanifest sw.js css js vendor icons web/
+      - uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ftps
+          local-dir: ./web/
+          server-dir: ./app/

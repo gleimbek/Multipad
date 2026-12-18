@@ -1,8 +1,9 @@
-# Genera los instaladores de Multipad y los publica en GitHub Releases.
+# Genera los instaladores de Multipad, los guarda en GitHub Releases (privado) y los sube a Hostinger,
+# a multipad.leimbekwebstudio.com/downloads, que es de donde se descargan.
 # Para publicar una versión: crea el release en GitHub con una etiqueta que empiece con "v" (por ejemplo v1.3.0),
 # o crea la etiqueta y súbela (git tag v1.3.0 && git push origin v1.3.0); si el release no existe, se crea solo.
 # Cada instalador se sube al release apenas termina, así una demora en uno (por ejemplo, la Mac) no retiene a los demás.
-# En cada pull request también se generan, para comprobar que compilan.
+# Con el repositorio privado, cada minuto de Mac cuenta diez veces: por eso ya no se generan en cada pull request.
 # También se puede correr a mano desde la pestaña Actions; en ese caso solo genera los archivos
 # (aparecen como "artifacts" de la ejecución) sin crear un release.
 name: Instaladores
@@ -10,7 +11,6 @@ name: Instaladores
 on:
   push:
     tags: ['v*']
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -99,3 +99,27 @@ jobs:
             || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Multipad ${TAG#v}" --generate-notes \
             || true
           gh release upload "$TAG" "Multipad.apk" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Sube a Hostinger los instaladores que se generaron. Si uno falló (por ejemplo, la Mac sin máquina disponible),
+  # sube los demás y en /downloads queda la versión anterior de ese archivo hasta que se vuelva a generar.
+  hostinger:
+    needs: [escritorio, android]
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: listos
+          merge-multiple: true
+      - name: Subir por FTP
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+          ls -la listos
+          # Cada archivo se sube con otro nombre y luego se renombra: nadie descarga un instalador a medias.
+          cmds="set ftp:ssl-force true; set ftp:ssl-protect-data true; set net:max-retries 3; mkdir -p downloads; cd downloads;"
+          for f in listos/*; do n=$(basename "$f"); cmds="$cmds put $f -o $n.part; mv $n.part $n;"; done
+          lftp -u "$FTP_USERNAME","$FTP_PASSWORD" -e "$cmds bye" "$FTP_SERVER"

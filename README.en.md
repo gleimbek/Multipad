@@ -37,18 +37,13 @@ If the program reads keyboard input (`input()`, `Scanner`, `cin`), type the answ
 
 The default Judge0 server is the public instance at `https://ce.judge0.com`. If it does not respond, set another one in Run → Server for Java, C++, C#… (RapidAPI with your key, or your own Judge0). Code sent to Judge0 leaves the device; everything else stays in the browser. In Java, the public class must be named `Main`.
 
-## Publishing on GitHub Pages
+## Publishing on Hostinger
 
-```bash
-git remote add origin https://github.com/gleimbek/multipad.git
-git push -u origin main
-```
-
-Then Settings → Pages → Deploy from a branch, `main`, `/ (root)`. When you publish changes, bump `VERSION` in `sw.js` so installed copies update.
+Multipad lives at `https://multipad.leimbekwebstudio.com`: the site at the root, the editor in `/app` and the installers in `/downloads`. Every push to `main` publishes `/app` through `.github/workflows/hostinger.yml`, and every `v*` tag uploads the installers. Both repositories need the `FTP_SERVER`, `FTP_USERNAME` and `FTP_PASSWORD` secrets. When you publish changes, bump `VERSION` in `sw.js` so installed copies update.
 
 ## Installing
 
-Open `https://gleimbek.github.io/multipad/`, then:
+Open `https://multipad.leimbekwebstudio.com/app/`, then:
 
 - Windows / Mac / Linux (Chrome or Edge): install icon in the address bar, or File → Install Multipad.
 - Android (Chrome): ⋮ menu → Install app.

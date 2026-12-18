@@ -930,6 +930,8 @@ Object.assign(fr, {
 
 // Versión 1.9.5: textos de Aula que estaban fijos en español.
 Object.assign(es, {
+  "aula.x.importMenu": "Importar ejercicio (.mpaula)…",
+  "aula.x.imported": "\"{title}\" se agregó a Mis ejercicios. Sus archivos están en la carpeta Ejercicios.",
   "aula.x.subsFolder": "Entregas",
   "aula.x.srvNoConfig": "El servidor de entregas no está configurado. Avisa al docente.",
   "aula.x.srvOffline": "No hay conexión con el servidor de entregas ({detail}). Revisa tu internet; si sigue fallando, avisa al docente.",
@@ -1007,6 +1009,8 @@ Object.assign(es, {
 });
 
 Object.assign(en, {
+  "aula.x.importMenu": "Import exercise (.mpaula)…",
+  "aula.x.imported": "\"{title}\" was added to My exercises. Its files are in the Exercises folder.",
   "aula.x.subsFolder": "Submissions",
   "aula.x.srvNoConfig": "The submission server is not set up. Tell your teacher.",
   "aula.x.srvOffline": "Can't reach the submission server ({detail}). Check your internet; if it keeps failing, tell your teacher.",
@@ -1084,6 +1088,8 @@ Object.assign(en, {
 });
 
 Object.assign(pt, {
+  "aula.x.importMenu": "Importar exercício (.mpaula)…",
+  "aula.x.imported": "\"{title}\" foi adicionado a Meus exercícios. Os arquivos estão na pasta Exercícios.",
   "aula.x.subsFolder": "Entregas",
   "aula.x.srvNoConfig": "O servidor de entregas não está configurado. Avise o professor.",
   "aula.x.srvOffline": "Sem conexão com o servidor de entregas ({detail}). Verifique sua internet; se continuar falhando, avise o professor.",
@@ -1161,6 +1167,8 @@ Object.assign(pt, {
 });
 
 Object.assign(fr, {
+  "aula.x.importMenu": "Importer un exercice (.mpaula)…",
+  "aula.x.imported": "\"{title}\" a été ajouté à Mes exercices. Ses fichiers sont dans le dossier Exercices.",
   "aula.x.subsFolder": "Rendus",
   "aula.x.srvNoConfig": "Le serveur de rendus n'est pas configuré. Prévenez votre enseignant.",
   "aula.x.srvOffline": "Impossible de joindre le serveur de rendus ({detail}). Vérifiez votre connexion ; si le problème persiste, prévenez votre enseignant.",

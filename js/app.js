@@ -9,7 +9,7 @@ import * as aula from './aula.js';
 import { lintFor, LINTED } from './lint.js';
 
 // Cambiarla junto con package.json y VERSION de sw.js en cada versión.
-const APP_VERSION = '1.9.5';
+const APP_VERSION = '1.9.6';
 
 const TAB_MIME = 'application/x-multipad-tab';
 const isTouch = () => matchMedia('(pointer: coarse)').matches;

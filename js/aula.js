@@ -1447,6 +1447,33 @@ async function editor(existing = null) {
   title.focus();
 }
 
+// Un .mpaula que el docente ya tenía vuelve a My exercises sin abrirlo como alumno.
+// Sus archivos se copian al editor (carpeta Exercises) para poder seguir cambiándolos.
+async function importExercise(file) {
+  let ex;
+  try { ex = validate(JSON.parse(await file.text())); }
+  catch { toast(t('aula.badFile', { name: file.name }), { timeout: 8000 }); return; }
+  const folder = `${t('aula.ed.folder')}/${cleanFolder(ex.title)}`;
+  const docs = await api.allDocs();
+  ex.srcIds = {};
+  for (const f of ex.files) {
+    const same = docs.find((d) => d.name === f.name && (d.folder || '') === folder && normText(d.text) === f.content);
+    const id = same ? same.id : (await api.createDoc({ name: f.name, content: f.content, savedContent: f.content, folder })).id;
+    ex.srcIds[f.name] = id;
+  }
+  for (const m of ex.media) {
+    const a = await api.addMedia(new File([m.blob], m.name, { type: m.type }), { folder, given: false });
+    if (a) m.src = a.id;
+  }
+  const list = (await loadMine()).filter((x) => x.id !== ex.id);
+  list.unshift({ ...ex, savedAt: Date.now() });
+  await saveMine(list.slice(0, 100));
+  api.refreshDocList();
+  api.refreshImages();
+  toast(t('aula.x.imported', { title: ex.title }), { timeout: 8000 });
+  await editor(list[0]);
+}
+
 async function myExercises() {
   const list = await loadMine();
   if (!list.length) { toast(t('aula.mine.none')); return; }
@@ -1892,6 +1919,7 @@ export function menuItems() {
     { title: t('aula.menu.teacher') },
     { label: t('aula.menu.create'), action: () => editor() },
     { label: t('aula.menu.mine'), action: () => myExercises() },
+    { label: t('aula.x.importMenu'), action: () => pickFiles('.mpaula,application/json', false, (f) => importExercise(f[0])) },
     { label: t('aula.menu.review'), action: () => review() },
     'sep',
     { title: t('aula.menu.student') },

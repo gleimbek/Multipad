@@ -103,19 +103,12 @@ python -m http.server 8080
 
 O copia la carpeta a htdocs de XAMPP y abre http://localhost/multipad/.
 
-## Publicarlo en GitHub Pages
+## Publicación en Hostinger
 
-1. Crea un repositorio vacío en GitHub llamado `multipad` (sin README, para no tener conflictos).
-2. Desde esta carpeta:
+Multipad vive en `https://multipad.leimbekwebstudio.com`: el sitio en la raíz (repo `gleimbek/Multipad-site`), el editor en `/app` y los instaladores en `/downloads`. Los dos repositorios son privados.
 
-   ```bash
-   git remote add origin https://github.com/gleimbek/multipad.git
-   git branch -M main
-   git push -u origin main
-   ```
-
-3. En GitHub: **Settings → Pages → Build and deployment → Source: Deploy from a branch**, rama main, carpeta / (root). Guarda.
-4. En un par de minutos queda en `https://gleimbek.github.io/multipad/`.
+- Cada cambio que llega a `main` se publica solo en `/app` con `.github/workflows/hostinger.yml`. Sube por FTP únicamente los archivos de la app web que cambiaron.
+- Los dos repositorios necesitan los secretos `FTP_SERVER`, `FTP_USERNAME` y `FTP_PASSWORD` (Settings → Secrets and variables → Actions). La cuenta FTP tiene como carpeta la `public_html` del subdominio.
 
 ### Cuando publiques cambios
 
@@ -123,7 +116,7 @@ Abre sw.js y sube el número de VERSION (por ejemplo `multipad-v1.0.1). Si no lo
 
 ## Instalarlo en cada dispositivo
 
-Abre https://gleimbek.github.io/multipad/ y:
+Abre https://multipad.leimbekwebstudio.com/app/ y:
 
 - **Windows / Mac / Linux (Chrome o Edge):** el ícono de instalar en la barra de direcciones, o menú **Archivo → Instalar Multipad**. Queda como app con su propia ventana y en el menú Inicio/Launchpad. En Windows además aparece en "Abrir con…" para archivos de código.
 - **Android (Chrome):** menú ⋮ → **Instalar aplicación** (o "Agregar a la pantalla principal").
@@ -194,14 +187,14 @@ Además de instalarse desde el navegador, Multipad se empaqueta como programa:
 - **Windows, Mac y Linux:** con Electron (`electron/main.js`). Sirve los mismos archivos de la app desde `app://multipad`, así funcionan las varias ventanas, abrir carpetas y guardar directo en el archivo.
 - **Android:** con Capacitor (`capacitor.config.json` y `tools/android-www.js`).
 
-GitHub Actions (`.github/workflows/instaladores.yml`) genera los cuatro archivos y los publica en un release cada vez que subes una etiqueta que empieza con `v`:
+GitHub Actions (`.github/workflows/instaladores.yml`) genera los cuatro archivos, los guarda en un release y los sube a `/downloads` en Hostinger cada vez que subes una etiqueta que empieza con `v`:
 
 ```bash
 git tag v1.3.1
 git push origin v1.3.1
 ```
 
-Los archivos quedan con nombres fijos (`Multipad-Setup.exe`, `Multipad.dmg`, `Multipad.AppImage`, `Multipad.apk`), así que el enlace `https://github.com/gleimbek/Multipad/releases/latest/download/<archivo>` siempre apunta a la versión más reciente. Para que cualquiera pueda descargarlos, el repositorio tiene que ser público.
+Los archivos quedan con nombres fijos (`Multipad-Setup.exe`, `Multipad.dmg`, `Multipad.AppImage`, `Multipad.apk`), así que `https://multipad.leimbekwebstudio.com/downloads/<archivo>` siempre es la versión más reciente.
 
 Para probar la versión de escritorio en tu computadora:
 
