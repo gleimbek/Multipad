@@ -107,8 +107,9 @@ O copia la carpeta a htdocs de XAMPP y abre http://localhost/multipad/.
 
 Multipad vive en `https://multipad.leimbekwebstudio.com`: el sitio en la raíz (repo `gleimbek/Multipad-site`), el editor en `/app` y los instaladores en `/downloads`. Los dos repositorios son privados.
 
-- Cada cambio que llega a `main` se publica solo en `/app` con `.github/workflows/hostinger.yml`. Sube por SFTP únicamente los archivos de la app web que cambiaron.
-- Los dos repositorios necesitan los secretos `SFTP_HOST`, `SFTP_USERNAME` y `SFTP_PASSWORD` (Settings → Secrets and variables → Actions), los datos de hPanel → Advanced → SSH Access. Se sube por SFTP, puerto 65002.
+- Hostinger se trae los cambios desde GitHub cada 5 minutos con `~/bin/multipad-sync.sh` (copia en `tools/hostinger/multipad-sync.sh`), que ejecuta un cron de la cuenta. Publica `main` del sitio en la raíz, los archivos de la app web de `main` en `/app` y los instaladores de la última release en `/downloads`.
+- El script lee los repositorios privados con un token de GitHub de solo lectura guardado en `~/.multipad-token` en Hostinger. Lo que pasa queda en `~/multipad-sync.log`.
+- GitHub Actions no sube nada a Hostinger: Hostinger bloquea las conexiones que vienen de sus máquinas.
 
 ### Cuando publiques cambios
 

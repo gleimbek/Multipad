@@ -1,5 +1,6 @@
-# Genera los instaladores de Multipad, los guarda en GitHub Releases (privado) y los sube a Hostinger,
-# a multipad.leimbekwebstudio.com/downloads, que es de donde se descargan.
+# Genera los instaladores de Multipad y los guarda en GitHub Releases (privado).
+# Hostinger los trae solo a multipad.leimbekwebstudio.com/downloads, de donde se descargan
+# (script ~/bin/multipad-sync.sh, cada 5 minutos; copia en tools/hostinger/multipad-sync.sh).
 # Para publicar una versión: crea el release en GitHub con una etiqueta que empiece con "v" (por ejemplo v1.3.0),
 # o crea la etiqueta y súbela (git tag v1.3.0 && git push origin v1.3.0); si el release no existe, se crea solo.
 # Cada instalador se sube al release apenas termina, así una demora en uno (por ejemplo, la Mac) no retiene a los demás.
@@ -99,28 +100,3 @@ jobs:
             || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Multipad ${TAG#v}" --generate-notes \
             || true
           gh release upload "$TAG" "Multipad.apk" --repo "$GITHUB_REPOSITORY" --clobber
-
-  # Sube a Hostinger los instaladores que se generaron. Si uno falló (por ejemplo, la Mac sin máquina disponible),
-  # sube los demás y en /downloads queda la versión anterior de ese archivo hasta que se vuelva a generar.
-  hostinger:
-    needs: [escritorio, android]
-    if: always() && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: listos
-          merge-multiple: true
-      - name: Subir por SFTP
-        env:
-          SFTP_HOST: ${{ secrets.SFTP_HOST }}
-          SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
-          SFTP_PASSWORD: ${{ secrets.SFTP_PASSWORD }}
-          DESTINO: domains/multipad.leimbekwebstudio.com/public_html/downloads
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq lftp
-          ls -la listos
-          # Cada archivo se sube con otro nombre y luego se renombra: nadie descarga un instalador a medias.
-          cmds="set sftp:auto-confirm yes; set net:max-retries 3; mkdir -p -f $DESTINO; cd $DESTINO;"
-          for f in listos/*; do n=$(basename "$f"); cmds="$cmds put $f -o $n.part; rm -f $n; mv $n.part $n;"; done
-          lftp -u "$SFTP_USERNAME","$SFTP_PASSWORD" -p 65002 -e "$cmds bye" "sftp://$SFTP_HOST"
