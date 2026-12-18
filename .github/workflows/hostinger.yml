@@ -1,6 +1,6 @@
 # Publica el editor en Hostinger (multipad.leimbekwebstudio.com/app) cada vez que cambia main.
-# Solo sube los archivos de la app web y solo los que cambiaron.
-# Necesita los secretos FTP_SERVER, FTP_USERNAME y FTP_PASSWORD (Settings → Secrets and variables → Actions).
+# Sube por SFTP (todo cifrado) solo los archivos de la app web.
+# Necesita los secretos SFTP_HOST, SFTP_USERNAME y SFTP_PASSWORD (hPanel → Advanced → SSH Access).
 name: Publicar en Hostinger
 
 on:
@@ -21,11 +21,12 @@ jobs:
         run: |
           mkdir web
           cp -r index.html preview.html manifest.webmanifest sw.js css js vendor icons web/
-      - uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftps
-          local-dir: ./web/
-          server-dir: ./app/
+      - name: Subir por SFTP
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
+          SFTP_PASSWORD: ${{ secrets.SFTP_PASSWORD }}
+          DESTINO: domains/multipad.leimbekwebstudio.com/public_html/app
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+          lftp -u "$SFTP_USERNAME","$SFTP_PASSWORD" -p 65002 -e "set sftp:auto-confirm yes; set net:max-retries 3; set net:timeout 30; mkdir -p -f $DESTINO; mirror -R --verbose --parallel=4 web/ $DESTINO/; bye" "sftp://$SFTP_HOST"

@@ -39,7 +39,7 @@ The default Judge0 server is the public instance at `https://ce.judge0.com`. If 
 
 ## Publishing on Hostinger
 
-Multipad lives at `https://multipad.leimbekwebstudio.com`: the site at the root, the editor in `/app` and the installers in `/downloads`. Every push to `main` publishes `/app` through `.github/workflows/hostinger.yml`, and every `v*` tag uploads the installers. Both repositories need the `FTP_SERVER`, `FTP_USERNAME` and `FTP_PASSWORD` secrets. When you publish changes, bump `VERSION` in `sw.js` so installed copies update.
+Multipad lives at `https://multipad.leimbekwebstudio.com`: the site at the root, the editor in `/app` and the installers in `/downloads`. Every push to `main` publishes `/app` through `.github/workflows/hostinger.yml`, and every `v*` tag uploads the installers. Both repositories need the `SFTP_HOST`, `SFTP_USERNAME` and `SFTP_PASSWORD` secrets (hPanel → Advanced → SSH Access); uploads go over SFTP on port 65002. When you publish changes, bump `VERSION` in `sw.js` so installed copies update.
 
 ## Installing
 

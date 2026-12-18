@@ -107,8 +107,8 @@ O copia la carpeta a htdocs de XAMPP y abre http://localhost/multipad/.
 
 Multipad vive en `https://multipad.leimbekwebstudio.com`: el sitio en la raíz (repo `gleimbek/Multipad-site`), el editor en `/app` y los instaladores en `/downloads`. Los dos repositorios son privados.
 
-- Cada cambio que llega a `main` se publica solo en `/app` con `.github/workflows/hostinger.yml`. Sube por FTP únicamente los archivos de la app web que cambiaron.
-- Los dos repositorios necesitan los secretos `FTP_SERVER`, `FTP_USERNAME` y `FTP_PASSWORD` (Settings → Secrets and variables → Actions). La cuenta FTP tiene como carpeta la `public_html` del subdominio.
+- Cada cambio que llega a `main` se publica solo en `/app` con `.github/workflows/hostinger.yml`. Sube por SFTP únicamente los archivos de la app web que cambiaron.
+- Los dos repositorios necesitan los secretos `SFTP_HOST`, `SFTP_USERNAME` y `SFTP_PASSWORD` (Settings → Secrets and variables → Actions), los datos de hPanel → Advanced → SSH Access. Se sube por SFTP, puerto 65002.
 
 ### Cuando publiques cambios
 
