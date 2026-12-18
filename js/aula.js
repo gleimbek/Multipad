@@ -60,10 +60,22 @@ const normText = (s) => String(s || '').replace(/\r\n?/g, '\n');
 const fmtMin = (ms) => (ms > 0 ? Math.max(1, Math.round(ms / 60000)) : 0);
 const fmtTime = (ts) => (ts ? new Date(ts).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—');
 
+// El servidor responde en español: se traduce al idioma del editor.
+const SERVER_ERRORS = [
+  [/configurar SUPABASE/i, 'srvNoConfig'], [/Faltan datos/i, 'srvMissing'], [/supera|15 MB/i, 'srvTooBig'],
+  [/codificación|ZIP válido/i, 'srvBadZip'], [/guardar el ZIP|registrar la entrega/i, 'srvSaveFail'],
+  [/Contraseña docente/i, 'srvBadPassword'], [/consultar las entregas/i, 'srvListFail'],
+  [/No se encontró la entrega/i, 'srvNotFound'], [/enlace de descarga/i, 'srvLinkFail'],
+];
+function serverMessage(raw, status) {
+  const hit = raw && SERVER_ERRORS.find(([re]) => re.test(raw));
+  return hit ? t('aula.x.' + hit[1]) : t('aula.x.srvStatus', { status });
+}
+
 const CLOUD_FUNCTION = `${SUPABASE_URL}/functions/v1/multipad-submissions`;
 async function cloudRequest(action, payload = {}) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    throw new Error('El servidor de entregas no está configurado. Avisa al docente.');
+    throw new Error(t('aula.x.srvNoConfig'));
   }
   let response;
   try {
@@ -78,16 +90,14 @@ async function cloudRequest(action, payload = {}) {
     });
   } catch (err) {
     const detail = err?.message || String(err || '');
-    throw new Error(
-      `No hay conexión con el servidor de entregas (${detail}). Revisa tu internet; si persiste, avisa al docente.`
-    );
+    throw new Error(t('aula.x.srvOffline', { detail }));
   }
   const raw = await response.text();
   let data = {};
   try { data = raw ? JSON.parse(raw) : {}; } catch { data = { error: raw.slice(0, 500) }; }
   if (!response.ok || data.error) {
     const code = response.headers.get('sb-error-code');
-    const err = new Error(`${data.error || `El servidor respondió ${response.status}`}${code ? ` (${code})` : ''}`);
+    const err = new Error(serverMessage(data.error, response.status) + (code ? ` (${code})` : ''));
     err.status = response.status;
     throw err;
   }
@@ -111,14 +121,14 @@ function blobToBase64(blob) {
 async function cloudDownload(submissionId, teacherPassword) {
   const result = await cloudRequest('download', { submission_id: submissionId, ...(teacherPassword ? { teacher_password: teacherPassword } : {}) });
   const response = await fetch(result.signed_url);
-  if (!response.ok) throw new Error('No se pudo descargar el ZIP.');
+  if (!response.ok) throw new Error(t('aula.x.zipFail'));
   return await response.blob();
 }
 
 
 function secretPrompt({ title, text, placeholder }) {
   return new Promise((resolve) => {
-    const input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: placeholder || 'Contraseña' });
+    const input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: placeholder || t('aula.x.pwPh') });
     let close;
     const done = (value) => { close(); resolve(value); };
     const box = el('form', { class: 'modal', onsubmit: (e) => { e.preventDefault(); done(input.value || null); } },
@@ -173,17 +183,17 @@ async function passwordKey(password, salt) {
 async function ensureTeacherKey(ex) {
   if (ex.teacherKeyId && ex.teacherPublicKey) {
     if (await db.get(TEACHER_KEY_PREFIX + ex.teacherKeyId)) return true;
-    toast('Este assignment ya tiene una clave, pero no está su backup privado en este navegador. Importa el archivo .mpkey antes de volver a compartirlo.', { timeout: 10000 });
+    toast(t('aula.x.keyNoBackup'), { timeout: 10000 });
     return false;
   }
   const keyId = uid() + uid() + Date.now().toString(36);
   const pair = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 3072, publicExponent: new Uint8Array([1,0,1]), hash: 'SHA-256' }, true, ['encrypt', 'decrypt']);
   const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
   const privateJwk = JSON.stringify(await crypto.subtle.exportKey('jwk', pair.privateKey));
-  let password = await secretPrompt({ title: 'Crea una contraseña para proteger la clave privada. La necesitarás al revisar las entregas. Guárdala en un lugar seguro.', text: 'Proteger la clave privada del docente', placeholder: 'Contraseña segura' });
-  if (!password || password.length < 10) { toast('La contraseña debe tener al menos 10 caracteres. Vuelve a exportar el assignment.'); return false; }
-  const again = await secretPrompt({ title: 'Escribe nuevamente la contraseña de la clave del docente.', text: 'Confirmar contraseña', placeholder: 'Repetir contraseña' });
-  if (again !== password) { toast('Las contraseñas no coinciden. No se creó la clave.'); return false; }
+  let password = await secretPrompt({ title: t('aula.x.keyCreateText'), text: t('aula.x.keyCreateTitle'), placeholder: t('aula.x.keyCreatePh') });
+  if (!password || password.length < 10) { toast(t('aula.x.keyShort')); return false; }
+  const again = await secretPrompt({ title: t('aula.x.keyAgainText'), text: t('aula.x.keyAgainTitle'), placeholder: t('aula.x.keyAgainPh') });
+  if (again !== password) { toast(t('aula.x.keyMismatch')); return false; }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrapping = await passwordKey(password, salt);
@@ -193,15 +203,15 @@ async function ensureTeacherKey(ex) {
   unlockedTeacherKeys.set(keyId, pair.privateKey);
   ex.teacherKeyId = keyId;
   ex.teacherPublicKey = publicJwk;
-  toast('Clave del docente creada y protegida en este navegador. Descarga también el backup .mpkey desde el botón de respaldo.');
+  toast(t('aula.x.keyCreated'));
   return true;
 }
 async function getTeacherPrivateKey(ex) {
   if (unlockedTeacherKeys.has(ex.teacherKeyId)) return unlockedTeacherKeys.get(ex.teacherKeyId);
   const saved = await db.get(TEACHER_KEY_PREFIX + ex.teacherKeyId);
-  if (!saved) throw new Error('No se encuentra la clave privada de este docente en este navegador.');
-  const password = await secretPrompt({ title: 'Introduce la contraseña creada al exportar el assignment.', text: 'Desbloquear clave del docente', placeholder: 'Contraseña de la clave' });
-  if (!password) throw new Error('Se canceló el desbloqueo de la clave.');
+  if (!saved) throw new Error(t('aula.x.keyMissing'));
+  const password = await secretPrompt({ title: t('aula.x.keyUnlockText'), text: t('aula.x.keyUnlockTitle'), placeholder: t('aula.x.keyUnlockPh') });
+  if (!password) throw new Error(t('aula.x.keyCancelled'));
   try {
     const key = await passwordKey(password, unb64u(saved.salt));
     const raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64u(saved.iv) }, key, unb64u(saved.cipher));
@@ -209,10 +219,10 @@ async function getTeacherPrivateKey(ex) {
     const privateKey = await crypto.subtle.importKey('jwk', privateJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
     unlockedTeacherKeys.set(ex.teacherKeyId, privateKey);
     return privateKey;
-  } catch { throw new Error('Contraseña incorrecta o clave privada dañada.'); }
+  } catch { throw new Error(t('aula.x.keyWrong')); }
 }
 async function encryptSubmission(ex, payload) {
-  if (!ex.teacherPublicKey || !ex.teacherKeyId) throw new Error('Este assignment no contiene la clave pública del docente. El docente debe volver a exportarlo desde Multipad.');
+  if (!ex.teacherPublicKey || !ex.teacherKeyId) throw new Error(t('aula.x.keyNoPublic'));
   const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -224,7 +234,7 @@ async function encryptSubmission(ex, payload) {
 }
 async function decryptSubmission(envelope) {
   const keyId = envelope.keyId;
-  if (!keyId) throw new Error('La entrega cifrada no identifica la clave del docente.');
+  if (!keyId) throw new Error(t('aula.x.keyNoId'));
   const keyEx = { teacherKeyId: keyId };
   const privateKey = await getTeacherPrivateKey(keyEx);
   const rawAes = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, unb64u(envelope.wrappedKey));
@@ -413,9 +423,9 @@ async function askStudentIdentity(force = false) {
   let code = (await db.get(CODE_KEY)) || '';
   let name = (await db.get(NAME_KEY)) || '';
   if (!force && active?.studentCode && active?.name) return { code: active.studentCode, name: active.name };
-  code = await promptModal({ title: 'Registro del estudiante · 1 de 2', text: 'Introduce tu código de estudiante asignado por el docente.', value: code, placeholder: 'Código de estudiante' });
+  code = await promptModal({ title: t('aula.x.reg1Title'), text: t('aula.x.reg1Text'), value: code, placeholder: t('aula.x.reg1Ph') });
   if (!code) return null;
-  name = await promptModal({ title: 'Registro del estudiante · 2 de 2', text: 'Escribe tu nombre y apellido como aparecen en Canvas.', value: name, placeholder: 'Nombre y apellido' });
+  name = await promptModal({ title: t('aula.x.reg2Title'), text: t('aula.x.reg2Text'), value: name, placeholder: t('aula.x.reg2Ph') });
   if (!name) return null;
   code = code.trim().slice(0, 80); name = name.trim().slice(0, 80);
   await db.set(CODE_KEY, code); await db.set(NAME_KEY, name);
@@ -438,10 +448,10 @@ async function startExercise(ex) {
   const prev = (await db.get(ACTIVE_KEY));
   const same = prev && prev.ex?.id === ex.id ? prev : null;
   const identity = same?.studentCode && same?.name ? { code: same.studentCode, name: same.name } : await askStudentIdentity();
-  if (!identity) { toast('Debes completar el registro para abrir este assignment.'); return; }
+  if (!identity) { toast(t('aula.x.regRequired')); return; }
   active = same || {
     ex,
-    folder: 'Aula/' + cleanFolder(ex.title),
+    folder: cleanFolder(t('menu.aula')) + '/' + cleanFolder(ex.title),
     docIds: {},
     name: identity.name,
     studentCode: identity.code,
@@ -700,7 +710,7 @@ function formatBar(area, onChange) {
     btn('code', '</>', t('aula.fmt.code'), 'formatBlock', 'pre'),
     btn('mark', el('mark', { text: 'ab' }), t('aula.fmt.mark'), 'hiliteColor', '#ffe066'));
   const size = el('select', { class: 'aula-fmt-size', 'aria-label': t('aula.fmt.size') },
-    ...[['2', 'Pequeño'], ['3', 'Normal'], ['4', 'Grande'], ['5', 'Muy grande']].map(([v, label]) => el('option', { value: v, text: label })));
+    ...[['2', t('aula.x.sizeS')], ['3', t('aula.x.sizeM')], ['4', t('aula.x.sizeL')], ['5', t('aula.x.sizeXL')]].map(([v, label]) => el('option', { value: v, text: label })));
   size.value = '3';
   size.addEventListener('change', () => run('fontSize', size.value));
   bar.append(size, el('span', { class: 'sep' }));
@@ -850,10 +860,10 @@ async function submitNow() {
   const submittedAt = Date.now();
   const register = [
     `ID: ${active.studentCode}`,
-    `Nombre: ${name}`,
-    `Fecha de entrega: ${new Date(submittedAt).toISOString()}`,
-    `Assignment: ${active.ex.title}`,
-    ...(skipped.length ? [`Archivos del docente no incluidos por su peso: ${skipped.join(', ')}`] : []),
+    `${t('aula.x.regName')}: ${name}`,
+    `${t('aula.x.regDate')}: ${new Date(submittedAt).toISOString()}`,
+    `${t('aula.x.regTitle')}: ${active.ex.title}`,
+    ...(skipped.length ? [`${t('aula.x.regSkipped')}: ${skipped.join(', ')}`] : []),
   ].join('\r\n') + '\r\n';
   const zipEntries = files.map((f) => {
     let path = cleanName(f.name);
@@ -1465,13 +1475,19 @@ async function myExercises() {
 
 /* ---------------- docente: revisar entregas ---------------- */
 
+const REGISTER_LABELS = {
+  regName: ['Name', 'Nombre', 'Nome', 'Nom'],
+  regDate: ['Submitted', 'Fecha de entrega', 'Data de entrega', 'Date de remise'],
+  regTitle: ['Assignment', 'Ejercicio', 'Exercício', 'Exercice'],
+};
+
 async function importTeacherKeyFile(file) {
   try {
     const data = JSON.parse(await file.text());
-    if (data.mp !== 'aula-teacher-key' || data.v !== 1 || !data.keyId || !data.record?.cipher || !data.record?.salt || !data.record?.iv) throw new Error('Formato de backup no válido.');
+    if (data.mp !== 'aula-teacher-key' || data.v !== 1 || !data.keyId || !data.record?.cipher || !data.record?.salt || !data.record?.iv) throw new Error(t('aula.x.backupBad'));
     await db.set(TEACHER_KEY_PREFIX + data.keyId, data.record);
-    toast('Backup de clave del docente importado. Al revisar la primera entrega se solicitará la contraseña.');
-  } catch (err) { toast(err.message || 'No se pudo importar el backup.', { timeout: 8000 }); }
+    toast(t('aula.x.backupOk'));
+  } catch (err) { toast(err.message || t('aula.x.backupFail'), { timeout: 8000 }); }
 }
 
 async function parseSubmissions(files) {
@@ -1484,16 +1500,23 @@ async function parseSubmissions(files) {
       const reg = entries.find((e) => e.path.split('/').pop().toLowerCase() === 'register.txt');
       if (reg) {
         const text = dec.decode(reg.bytes);
-        const pick = (label) => text.match(new RegExp('^' + label + ':\\s*(.*)$', 'im'))?.[1]?.trim() || '';
+        // register.txt se escribe en el idioma del alumno: se aceptan las etiquetas de los cuatro idiomas.
+        const pick = (key) => {
+          for (const label of key === 'ID' ? ['ID'] : REGISTER_LABELS[key]) {
+            const v = text.match(new RegExp('^' + label + ':\\s*(.*)$', 'im'))?.[1]?.trim();
+            if (v) return v;
+          }
+          return '';
+        };
         const studentCode = pick('ID');
-        const student = pick('Nombre');
-        const dateText = pick('Fecha de entrega');
+        const student = pick('regName');
+        const dateText = pick('regDate');
         const submittedAt = Date.parse(dateText) || file.lastModified || Date.now();
-        if (!studentCode || !student) throw new Error('register.txt no contiene ID y Nombre');
+        if (!studentCode || !student) throw new Error(t('aula.x.regBad'));
         const rest = entries.filter((e) => e.path !== reg.path && !e.dir).map((e) => ({ name: cleanName(e.path.split('/').pop()), bytes: e.bytes }));
         const own = rest.filter((e) => !MEDIA_RE.test(e.name)).map((e) => ({ name: e.name, text: dec.decode(e.bytes) }));
         const media = rest.filter((e) => MEDIA_RE.test(e.name)).map((e) => new File([e.bytes], e.name, { type: api.mediaType(e.name) }));
-        const title = pick('Assignment') || file.name.replace(/\.zip$/i, '').replace(/[-_]/g, ' ');
+        const title = pick('regTitle') || file.name.replace(/\.zip$/i, '').replace(/[-_]/g, ' ');
         found.push({
           meta: { student, studentCode, submittedAt },
           ex: { id: `${file.name}:${studentCode}`, title },
@@ -1526,14 +1549,14 @@ async function parseSubmissions(files) {
         found.push({ meta: m, ex, files: own, intact: true, source: file.name, originalZip: file });
         continue;
       }
-      throw new Error('No se encontró register.txt');
-    } catch (err) { bad.push(`${file.name}: ${err.message || 'ZIP no válido'}`); }
+      throw new Error(t('aula.x.regNotFound'));
+    } catch (err) { bad.push(`${file.name}: ${err.message || t('aula.x.zipBad')}`); }
   }
   return { found, bad };
 }
 
 async function openSubmission(s) {
-  const folder = `Entregas/${cleanFolder(s.ex.title)}/${cleanFolder(s.meta.student)}`;
+  const folder = `${cleanFolder(t('aula.x.subsFolder'))}/${cleanFolder(s.ex.title)}/${cleanFolder(s.meta.student)}`;
   const existing = (await api.allDocs()).filter((d) => (d.folder || '') === folder);
   let firstId = null;
   let htmlId = null;
@@ -1570,20 +1593,20 @@ async function review() {
   catch (err) {
     if (err.status === 401) {
       const pw = await promptModal({
-        title: 'Acceso docente',
-        text: 'El servidor todavía exige contraseña de revisión (la Edge Function desplegada es anterior a 1.8.14 o tiene MULTIPAD_TEACHER_PASSWORD configurado). Escríbela, o vuelve a desplegar la función sin ese secreto.',
-        placeholder: 'Contraseña docente', inputType: 'password', okLabel: 'Continuar',
+        title: t('aula.x.accessTitle'),
+        text: t('aula.x.accessText'),
+        placeholder: t('aula.x.accessPh'), inputType: 'password', okLabel: t('aula.x.continue'),
       });
       if (!pw) return;
       teacherPassword = pw;
       try { firstResult = await cloudRequest('list', { teacher_password: pw }); }
-      catch (err2) { toast(`No se pudieron cargar las entregas: ${err2.message}`, { timeout: 12000 }); return; }
+      catch (err2) { toast(t('aula.x.loadFail', { msg: err2.message }), { timeout: 12000 }); return; }
     }
     // Otros errores (red, función no desplegada...) se muestran dentro del panel.
   }
   const box = el('div', { class: 'modal wide aula-review', role: 'dialog' }, el('h2', { text: t('aula.rev.title') }));
-  const intro = el('p', { class: 'hint', text: 'Las entregas se actualizan automáticamente.' });
-  const refreshBtn = el('button', { type: 'button', class: 'btn primary', text: 'Actualizar entregas' });
+  const intro = el('p', { class: 'hint', text: t('aula.x.autoUpdate') });
+  const refreshBtn = el('button', { type: 'button', class: 'btn primary', text: t('aula.x.refresh') });
   const drop = el('div', { class: 'aula-drop' }, intro, el('div', { class: 'row' }, refreshBtn));
   const table = el('div', { class: 'aula-table-wrap' });
   const closeBtn = el('button', { type: 'button', class: 'btn', text: t('ui.close') });
@@ -1595,40 +1618,40 @@ async function review() {
 
   const draw = (subs) => {
     table.textContent = '';
-    if (!subs.length) { table.append(el('p', { class: 'hint', text: 'Todavía no hay entregas.' })); return; }
+    if (!subs.length) { table.append(el('p', { class: 'hint', text: t('aula.x.none') })); return; }
     const tbl = el('table', { class: 'aula-table' },
       el('thead', {}, el('tr', {},
-        el('th', { text: 'ID' }), el('th', { text: 'Student Name' }),
-        el('th', { text: 'Date' }), el('th', { text: 'File' }), el('th', { text: 'Acciones' }))));
+        el('th', { text: 'ID' }), el('th', { text: t('aula.x.colName') }),
+        el('th', { text: t('aula.x.colDate') }), el('th', { text: t('aula.x.colFile') }), el('th', { text: t('aula.x.colActions') }))));
     const tb = el('tbody');
     for (const sub of subs) {
-      const downloadBtn = el('button', { type: 'button', class: 'btn sm', text: 'Descargar ZIP' });
-      const openBtn = el('button', { type: 'button', class: 'btn sm', text: 'Abrir archivos' });
+      const downloadBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.x.downloadZip') });
+      const openBtn = el('button', { type: 'button', class: 'btn sm', text: t('aula.x.openFiles') });
       const getZip = async () => {
         downloadBtn.disabled = true; openBtn.disabled = true;
         try { return await cloudDownload(sub.id, teacherPassword); }
         finally { downloadBtn.disabled = false; openBtn.disabled = false; }
       };
       downloadBtn.addEventListener('click', async () => {
-        try { const blob = await getZip(); api.downloadBlob(blob, sub.file_name || 'entrega.zip'); }
-        catch (err) { toast(err.message || 'No se pudo descargar la entrega.', { timeout: 9000 }); }
+        try { const blob = await getZip(); api.downloadBlob(blob, sub.file_name || t('aula.x.zipDefault')); }
+        catch (err) { toast(err.message || t('aula.x.downloadFail'), { timeout: 9000 }); }
       });
       openBtn.addEventListener('click', async () => {
         try {
           const blob = await getZip();
-          const file = new File([blob], sub.file_name || 'entrega.zip', { type: 'application/zip', lastModified: Date.parse(sub.submitted_at) || Date.now() });
+          const file = new File([blob], sub.file_name || t('aula.x.zipDefault'), { type: 'application/zip', lastModified: Date.parse(sub.submitted_at) || Date.now() });
           const parsed = await parseSubmissions([file]);
-          if (!parsed.found.length) throw new Error(parsed.bad.join('; ') || 'El ZIP no contiene un register.txt válido.');
+          if (!parsed.found.length) throw new Error(parsed.bad.join('; ') || t('aula.x.regBad'));
           await openSubmission(parsed.found[0]);
           if (timer) clearInterval(timer); closed = true; close();
-          toast('Archivos de la entrega abiertos en Multipad.');
-        } catch (err) { toast(err.message || 'No se pudo abrir la entrega.', { timeout: 9000 }); }
+          toast(t('aula.x.opened'));
+        } catch (err) { toast(err.message || t('aula.x.openFail'), { timeout: 9000 }); }
       });
       tb.append(el('tr', {},
         el('td', { text: sub.student_id || '—' }),
         el('td', { text: sub.student_name || '—' }),
-        el('td', { text: fmtTime(Date.parse(sub.created_at || sub.submitted_at)), title: `ZIP creado en el dispositivo del alumno: ${fmtTime(Date.parse(sub.submitted_at))}` }),
-        el('td', { text: sub.file_name || 'entrega.zip' }),
+        el('td', { text: fmtTime(Date.parse(sub.created_at || sub.submitted_at)), title: t('aula.x.zipMade', { time: fmtTime(Date.parse(sub.submitted_at)) }) }),
+        el('td', { text: sub.file_name || t('aula.x.zipDefault') }),
         el('td', { class: 'acts' }, downloadBtn, openBtn)));
     }
     tbl.append(tb); table.append(tbl);
@@ -1636,19 +1659,19 @@ async function review() {
 
   const refresh = async (quiet = false) => {
     if (closed) return;
-    if (!quiet) { refreshBtn.disabled = true; intro.textContent = 'Consultando…'; }
+    if (!quiet) { refreshBtn.disabled = true; intro.textContent = t('aula.x.checking'); }
     try {
       const result = await cloudRequest('list', teacherPassword ? { teacher_password: teacherPassword } : {});
       draw(Array.isArray(result.submissions) ? result.submissions : []);
-      intro.textContent = `${result.submissions?.length || 0} entrega(s) · se actualiza cada 15 segundos.`;
+      intro.textContent = t('aula.x.count', { n: result.submissions?.length || 0 });
     } catch (err) {
-      intro.textContent = `No se pudieron cargar las entregas: ${err.message}`;
+      intro.textContent = t('aula.x.loadFail', { msg: err.message });
     } finally { refreshBtn.disabled = false; }
   };
   refreshBtn.addEventListener('click', () => refresh(false));
   if (firstResult) {
     draw(Array.isArray(firstResult.submissions) ? firstResult.submissions : []);
-    intro.textContent = `${firstResult.submissions?.length || 0} entrega(s) · se actualiza cada 15 segundos.`;
+    intro.textContent = t('aula.x.count', { n: firstResult.submissions?.length || 0 });
   } else await refresh(false);
   timer = setInterval(() => refresh(true), 15000);
 }
