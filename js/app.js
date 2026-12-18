@@ -8,6 +8,9 @@ import { createRunner, runKind } from './runner.js';
 import * as aula from './aula.js';
 import { lintFor, LINTED } from './lint.js';
 
+// Cambiarla junto con package.json y VERSION de sw.js en cada versión.
+const APP_VERSION = '1.9.5';
+
 const TAB_MIME = 'application/x-multipad-tab';
 const isTouch = () => matchMedia('(pointer: coarse)').matches;
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -2360,7 +2363,7 @@ function showShortcuts() {
 }
 
 function showAbout() {
-  infoModal('Multipad', el('p', { text: t('about.text') }), el('p', { text: t('about.credits') }));
+  infoModal(`Multipad ${APP_VERSION}`, el('p', { text: t('about.text') }), el('p', { text: t('about.credits') }));
 }
 
 const cmds = {
