@@ -11,6 +11,7 @@
 # para los repositorios Multipad y Multipad-site.
 
 set -u
+exec >> "$HOME/multipad-sync.log" 2>&1   # el cron de hPanel no guarda la salida: el script escribe su propio registro
 exec 9> "$HOME/.multipad-sync.lock"
 flock -n 9 || exit 0   # si la ejecución anterior sigue trabajando, esta no hace nada
 
@@ -20,6 +21,12 @@ WEB="$HOME/domains/multipad.leimbekwebstudio.com/public_html"
 OWNER="gleimbek"
 log() { echo "$(date -u +%FT%TZ) $*"; }
 
+# El File Manager de hPanel solo deja llegar a la carpeta del dominio: si el token
+# se dejó ahí (junto a public_html), se mueve a la carpeta principal con permisos 600.
+DROP="$HOME/domains/multipad.leimbekwebstudio.com/.multipad-token"
+if [ -s "$DROP" ]; then
+  mv -f "$DROP" "$TOKEN_FILE" && chmod 600 "$TOKEN_FILE" && log "token movido a $TOKEN_FILE"
+fi
 [ -s "$TOKEN_FILE" ] || { log "falta $TOKEN_FILE"; exit 1; }
 TOKEN="$(tr -d ' \r\n' < "$TOKEN_FILE")"
 AUTH="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"

@@ -4,7 +4,7 @@
   "version": "1.9.6",
   "description": "Editor de código con pestañas, paneles divididos y varias ventanas.",
   "author": "Gustavo Leimbek",
-  "homepage": "https://gleimbek.github.io/multipad/",
+  "homepage": "https://multipad.leimbekwebstudio.com/",
   "license": "UNLICENSED",
   "private": true,
   "main": "electron/main.js",
