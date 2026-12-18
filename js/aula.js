@@ -21,8 +21,9 @@ const FIELDS = {
 };
 // Campos que se pueden dejar vacíos.
 const OPTIONAL = { attr: ['value'], source: ['n'] };
-const LIMITS = { title: 200, instructions: 50000, files: 60, media: 60, mediaTotal: 60 * 1024 * 1024, zipTotal: 14.5 * 1024 * 1024, fileName: 100, fileSize: 500000, tests: 60, field: 2000 };
+const LIMITS = { title: 200, instructions: 16 * 1024 * 1024, files: 60, media: 60, mediaTotal: 60 * 1024 * 1024, zipTotal: 14.5 * 1024 * 1024, fileName: 100, fileSize: 500000, tests: 60, field: 2000 };
 const HASH_KEY = 'aula=';
+const INSTR_KEY = 'aula:instructions'; // aparte de la sesión: con imágenes pesan, y la sesión se guarda cada pocos segundos
 const ACTIVE_KEY = 'aula:active';
 const OPEN_KEY = 'multipad:exercise'; // en sessionStorage: id del ejercicio abierto en esta ventana
 const MINE_KEY = 'aula:mine';
@@ -30,7 +31,7 @@ const NAME_KEY = 'aula:name';
 const CODE_KEY = 'aula:student-code';
 const TEACHER_KEY_PREFIX = 'aula:teacher-key:';
 // Lo que pertenece a la sesión del alumno y se borra al entregar.
-export const SESSION_KEYS = [ACTIVE_KEY, NAME_KEY, CODE_KEY];
+export const SESSION_KEYS = [ACTIVE_KEY, INSTR_KEY, NAME_KEY, CODE_KEY];
 const unlockedTeacherKeys = new Map();
 
 let api = null;
@@ -262,13 +263,16 @@ function validate(raw) {
     if (mediaBytes > LIMITS.mediaTotal) throw new Error('media');
     media.push({ name, type, blob });
   }
+  // Cortarlas a la mitad rompería una imagen y todo lo que venga después.
+  if (String(raw.instructions || '').length > LIMITS.instructions) throw new Error('instructions');
   return {
     mp: 'aula',
     v: 1,
     media,
     id: str(raw.id, 40) || uid(),
     title: str(raw.title, LIMITS.title).trim() || 'Ejercicio',
-    instructions: str(raw.instructions, LIMITS.instructions),
+    instructions: String(raw.instructions || ''),
+    instrHtml: raw.instrHtml === true,
     files,
     tests,
     exam: true,
@@ -400,8 +404,9 @@ async function saveActive() {
   if (active) sessionStorage.setItem(OPEN_KEY, active.ex.id); else sessionStorage.removeItem(OPEN_KEY);
   clearTimeout(saveSoon);
   saveSoon = null;
-  if (active) await db.set(ACTIVE_KEY, active); else await db.set(ACTIVE_KEY, null);
+  await db.set(ACTIVE_KEY, active ? storedActive() : null);
 }
+const storedActive = () => ({ ...active, ex: { ...active.ex, instructions: '' } });
 const saveActiveSoon = () => { if (!saveSoon) saveSoon = setTimeout(saveActive, 4000); };
 
 async function askStudentIdentity(force = false) {
@@ -467,6 +472,7 @@ async function startExercise(ex) {
     if (!have.has(m.name)) await api.addMedia(new File([m.blob], m.name, { type: m.type }), { folder: active.folder, given: true });
   }
   active.ex = { ...ex, media: [] };
+  await db.set(INSTR_KEY, ex.instructions);
   await saveActive();
   api.showSidebar();
   api.refreshDocList();
@@ -563,8 +569,98 @@ let drawerTab = 'instructions';
 // Las instrucciones son Markdown; también aceptan <mark> y <span style="color:…"> (la barra de formato los inserta).
 // renderMarkdown las limpia con DOMPurify y el iframe no ejecuta scripts.
 export const TEXT_COLORS = ['#e5484d', '#3b82f6', '#22a55a', '#f08c00', '#9b5de5'];
-async function instructionsPage(md) {
-  const { renderMarkdown } = await import('../vendor/markdown.js');
+// Las instrucciones nuevas son HTML; las de ejercicios antiguos, Markdown.
+// El HTML se pasa en una sola línea: si no, los saltos y las sangrías de una tabla pegada se leerían como código.
+async function cleanInstructions(src, isHtml) {
+  const { renderMarkdown } = await import('../vendor/markdown.js'); // también limpia con DOMPurify
+  if (!isHtml && !/^\s*<(div|p|h\d|table|ul|ol|img|span|b|pre|font)\b/i.test(src)) return renderMarkdown(src);
+  const box = document.implementation.createHTMLDocument('').createElement('div');
+  box.innerHTML = src;
+  const html = box.innerHTML.replace(/(<pre\b[\s\S]*?<\/pre>)|\n/gi, (all, pre) => (pre ? pre.replace(/\n/g, '&#10;') : ' '));
+  return renderMarkdown(`<div>${html}</div>`).trim().replace(/^<div>|<\/div>$/g, '');
+}
+
+/* ---------------- pegar imágenes y tablas en las instrucciones ---------------- */
+
+// Imagen lista para guardar dentro del ejercicio. Las grandes se reducen a 1600 px de ancho.
+async function imageData(file) {
+  const asUrl = (blob) => new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => reject(r.error); r.readAsDataURL(blob); });
+  if (file.size < 300 * 1024 || /gif|svg/.test(file.type)) return asUrl(file);
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 1600 / bmp.width);
+  const canvas = el('canvas', { width: Math.round(bmp.width * scale), height: Math.round(bmp.height * scale) });
+  canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  const small = await new Promise((r) => canvas.toBlob(r, 'image/webp', 0.88));
+  return asUrl(small && small.size < file.size ? small : file);
+}
+
+// Limpia lo que llega de Word, Excel, Google Docs o una página: conserva la estructura y quita estilos
+// que en el panel del alumno (claro u oscuro) dejarían texto ilegible. Devuelve también cuántas imágenes no se pudieron leer.
+async function cleanPaste(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('style, script, meta, link, title').forEach((x) => x.remove());
+  let lost = 0;
+  for (const img of doc.querySelectorAll('img')) {
+    const src = img.getAttribute('src') || '';
+    if (/^data:image\//i.test(src)) continue;
+    let data = null;
+    if (/^(https?|blob):/i.test(src)) {
+      try { const r = await fetch(src); const b = await r.blob(); if (r.ok && /^image\//.test(b.type)) data = await imageData(b); } catch { /* el sitio no permite copiarla */ }
+    }
+    if (data) img.setAttribute('src', data);
+    else if (!/^https:/i.test(src)) { img.remove(); lost++; } // una ruta del equipo del docente no existe en el del alumno
+  }
+  for (const x of doc.body.querySelectorAll('*')) {
+    const cell = /^(TD|TH|TR)$/.test(x.tagName);
+    const keep = [];
+    for (const prop of ['text-align', 'font-weight', 'font-style', 'text-decoration-line']) { const v = x.style.getPropertyValue(prop); if (v) keep.push(`${prop}:${v}`); }
+    const bg = cell && (x.style.backgroundColor || x.getAttribute('bgcolor'));
+    if (bg && !/^(transparent|initial|inherit|white|#fff(fff)?|rgb\(255, 255, 255\))$/i.test(bg)) keep.push(`background-color:${bg}`, `color:${x.style.color || '#111'}`);
+    for (const a of [...x.attributes]) if (!/^(href|src|alt|colspan|rowspan)$/i.test(a.name)) x.removeAttribute(a.name);
+    if (keep.length) x.setAttribute('style', keep.join(';'));
+  }
+  const inner = (doc.body.innerHTML.match(/<!--StartFragment-->([\s\S]*)<!--EndFragment-->/i)?.[1] || doc.body.innerHTML).replace(/<!--[\s\S]*?-->/g, '');
+  return { html: await cleanInstructions(inner, true), lost };
+}
+
+function enablePaste(area, onChange) {
+  const insert = (html) => {
+    if (area.innerHTML.length + html.length > LIMITS.instructions) { toast(t('aula.ed.instrBig'), { timeout: 10000 }); return; }
+    area.focus();
+    document.execCommand('insertHTML', false, html);
+    onChange();
+  };
+  const insertImages = async (files) => {
+    for (const f of files) {
+      try { insert(`<img src="${await imageData(f)}" alt=""><br>`); }
+      catch { toast(t('aula.ed.badType', { name: f.name || 'image' }), { timeout: 8000 }); }
+    }
+  };
+  const images = (dt) => [...dt.files].filter((f) => /^image\//.test(f.type));
+  area.addEventListener('paste', async (e) => {
+    const files = images(e.clipboardData);
+    const html = e.clipboardData.getData('text/html');
+    if (!html && !files.length) return; // texto sencillo: lo pega el navegador
+    e.preventDefault();
+    // Al copiar una imagen suelta el portapapeles trae el archivo y un <img>: se usa el archivo.
+    // Excel trae la tabla y además una foto de la tabla: se usa la tabla.
+    const probe = html ? new DOMParser().parseFromString(html, 'text/html').body : null;
+    probe?.querySelectorAll('style, script').forEach((x) => x.remove());
+    if (files.length && (!probe || (!probe.textContent.trim() && !probe.querySelector('table')))) { await insertImages(files); return; }
+    const { html: clean, lost } = await cleanPaste(html);
+    insert(/<\/table>\s*(<\/div>\s*)*$/i.test(clean) ? clean + '<p><br></p>' : clean); // para poder seguir escribiendo fuera de la tabla
+    if (lost) toast(t('aula.ed.imgLost', { n: lost }), { timeout: 12000 });
+  });
+  area.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+  area.addEventListener('drop', (e) => {
+    const files = images(e.dataTransfer);
+    if (!files.length) return;
+    e.preventDefault();
+    insertImages(files);
+  });
+}
+
+async function instructionsPage(src, isHtml) {
   const dark = document.documentElement.dataset.theme !== 'light';
   return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>
 body{margin:0;padding:14px 16px;font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:${dark ? '#dbe3f4' : '#172036'};background:${dark ? '#0f1529' : '#f6f8fc'}}
@@ -572,8 +668,9 @@ h1,h2,h3{line-height:1.25;margin:1em 0 .4em}h1{font-size:20px}h2{font-size:17px}
 code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;background:${dark ? '#18213b' : '#e1e7f3'};border-radius:5px}
 code{padding:1px 4px}pre{padding:10px;overflow:auto}pre code{padding:0;background:none}
 mark{background:#ffe066;color:#1a1a1a;padding:0 3px;border-radius:3px}
-a{color:${dark ? '#6ea2ff' : '#1f63e6'}}img{max-width:100%}li{margin:.2em 0}
-</style></head><body>${renderMarkdown(md)}</body></html>`;
+a{color:${dark ? '#6ea2ff' : '#1f63e6'}}img{max-width:100%;height:auto}li{margin:.2em 0}
+table{border-collapse:collapse;max-width:100%;margin:.6em 0}td,th{border:1px solid ${dark ? '#3a4668' : '#b9c2d8'};padding:5px 9px;text-align:left;vertical-align:top}td p,th p{margin:0}
+</style></head><body>${await cleanInstructions(src, isHtml)}</body></html>`;
 }
 
 // Barra de formato para el cuadro de instrucciones: envuelve la selección con Markdown o con <mark>/<span>.
@@ -634,7 +731,7 @@ async function openDrawer(tab = drawerTab) {
   if (tab === 'instructions') {
     $('#aulaDrawerTitle').textContent = t('aula.instructions');
     const frame = el('iframe', { class: 'aula-instr', sandbox: 'allow-popups allow-popups-to-escape-sandbox', title: t('aula.instructions') });
-    frame.srcdoc = await instructionsPage(active.ex.instructions || t('aula.noInstructions'));
+    frame.srcdoc = await instructionsPage(active.ex.instructions || t('aula.noInstructions'), active.ex.instrHtml);
     body.append(frame);
     if (active.ex.tests.length) {
       body.append(el('p', { class: 'aula-hint', text: active.ex.showResults ? t('aula.hintCheck', { n: active.ex.tests.length }) : t('aula.hintHidden') }));
@@ -1028,16 +1125,16 @@ async function editor(existing = null) {
   const title = el('input', { type: 'text', value: ex.title, placeholder: t('aula.ed.titlePh'), maxlength: String(LIMITS.title) });
   const instr = el('div', { class: 'aula-instr-editor', contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true', 'aria-label': t('aula.ed.instr'), id: 'aulaInstrInput', spellcheck: 'true' });
   instr.dataset.placeholder = t('aula.ed.instrPh');
-  const { renderMarkdown } = await import('../vendor/markdown.js');
-  instr.innerHTML = renderMarkdown(ex.instructions || '');
+  instr.innerHTML = await cleanInstructions(ex.instructions || '', ex.instrHtml);
   const preview = el('iframe', { class: 'aula-instr-preview', sandbox: 'allow-popups allow-popups-to-escape-sandbox', title: t('aula.fmt.preview'), hidden: true });
   let previewSoon = null;
   const refreshPreview = () => {
     if (preview.hidden) return;
     clearTimeout(previewSoon);
-    previewSoon = setTimeout(async () => { preview.srcdoc = await instructionsPage(instr.innerHTML || t('aula.noInstructions')); }, 250);
+    previewSoon = setTimeout(async () => { preview.srcdoc = await instructionsPage(instr.innerHTML || t('aula.noInstructions'), true); }, 250);
   };
   instr.addEventListener('input', refreshPreview);
+  enablePaste(instr, refreshPreview);
   const previewBtn = el('button', { type: 'button', class: 'aula-fmt-btn wide', 'aria-pressed': 'false', text: t('aula.fmt.preview') });
   previewBtn.addEventListener('click', () => {
     preview.hidden = !preview.hidden;
@@ -1284,6 +1381,7 @@ async function editor(existing = null) {
   const collect = () => {
     ex.title = title.value.trim();
     ex.instructions = instr.innerHTML;
+    ex.instrHtml = true;
     ex.exam = true;
     ex.blockPaste = true;
     // Se descartan las pruebas con campos obligatorios vacíos (en "atributo" el valor es opcional).
@@ -1292,6 +1390,7 @@ async function editor(existing = null) {
   const ready = () => {
     collect();
     if (!ex.title) { toast(t('aula.ed.needTitle')); title.focus(); return false; }
+    if (ex.instructions.length > LIMITS.instructions) { toast(t('aula.ed.instrBig'), { timeout: 10000 }); return false; }
     return true;
   };
   const store = async () => {
@@ -1792,13 +1891,17 @@ export async function initAula(a) {
     active = null;
   }
   if (active) {
-    try { active.ex = validate(active.ex); } catch { active = null; }
+    try { active.ex = validate({ ...active.ex, instructions: active.ex.instructions || (await db.get(INSTR_KEY)) || '' }); } catch { active = null; }
   }
 
   $('#aulaBtnInstr').addEventListener('click', () => toggleDrawer('instructions'));
   $('#aulaBtnCheck').hidden = true;
   $('#aulaBtnSubmit').addEventListener('click', () => submit());
   $('#aulaDrawerClose').addEventListener('click', () => closeDrawer());
+  $('#aulaDrawerWide').addEventListener('click', () => {
+    const wide = $('#aulaDrawer').classList.toggle('wide');
+    $('#aulaDrawerWide').setAttribute('aria-pressed', String(wide));
+  });
   $('#aulaStudent').addEventListener('click', () => changeName());
   $('#aulaMore').addEventListener('click', () => {
     const r = $('#aulaMore').getBoundingClientRect();
@@ -1815,7 +1918,7 @@ export async function initAula(a) {
   window.addEventListener('blur', () => setTimeout(() => { if (!document.hasFocus()) markAway(); }, 0));
   window.addEventListener('focus', () => markBack());
   window.addEventListener('hashchange', () => openFromHash());
-  window.addEventListener('pagehide', () => { if (active) db.set(ACTIVE_KEY, active); });
+  window.addEventListener('pagehide', () => { if (active) db.set(ACTIVE_KEY, storedActive()); });
 
   // Tiempo activo: cuenta mientras la ventana está visible y con el foco.
   setInterval(() => {

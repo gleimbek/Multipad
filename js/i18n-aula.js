@@ -899,4 +899,33 @@ Object.assign(fr, {
   "aula.left": "Vous avez quitté l'exercice sans le rendre. L'éditeur est vide."
 });
 
+// Versión 1.9.4: imágenes y tablas en las instrucciones.
+Object.assign(es, {
+  "aula.wide": "Agrandar o reducir las instrucciones",
+  "aula.ed.instrBig": "Las instrucciones llevan demasiadas imágenes. Quita alguna, o agrégala como archivo en la sección Imágenes.",
+  "aula.ed.imgLost": "{n} imagen(es) no se pudieron copiar. Cópialas una por una en el programa original y pégalas aquí, o arrastra el archivo.",
+  "aula.ed.instrHint": "Puedes pegar o arrastrar imágenes y pegar tablas de Word, Excel, Google Docs o una página. El alumno ve las instrucciones al abrir el ejercicio."
+});
+
+Object.assign(en, {
+  "aula.wide": "Make the instructions larger or smaller",
+  "aula.ed.instrBig": "The instructions have too many images. Remove one, or add it as a file in the Images section.",
+  "aula.ed.imgLost": "{n} image(s) could not be copied. Copy them one by one in the original program and paste them here, or drop the file.",
+  "aula.ed.instrHint": "You can paste or drop images, and paste tables from Word, Excel, Google Docs or a web page. Students see the instructions when they open the exercise."
+});
+
+Object.assign(pt, {
+  "aula.wide": "Aumentar ou reduzir as instruções",
+  "aula.ed.instrBig": "As instruções têm imagens demais. Remova alguma ou adicione-a como arquivo na seção Imagens.",
+  "aula.ed.imgLost": "{n} imagem(ns) não puderam ser copiadas. Copie uma por uma no programa original e cole aqui, ou arraste o arquivo.",
+  "aula.ed.instrHint": "Você pode colar ou arrastar imagens e colar tabelas do Word, Excel, Google Docs ou de uma página. O aluno vê as instruções ao abrir o exercício."
+});
+
+Object.assign(fr, {
+  "aula.wide": "Agrandir ou réduire les consignes",
+  "aula.ed.instrBig": "Les consignes contiennent trop d'images. Retirez-en une ou ajoutez-la comme fichier dans la section Images.",
+  "aula.ed.imgLost": "{n} image(s) n'ont pas pu être copiées. Copiez-les une par une dans le programme d'origine et collez-les ici, ou déposez le fichier.",
+  "aula.ed.instrHint": "Vous pouvez coller ou déposer des images, et coller des tableaux depuis Word, Excel, Google Docs ou une page web. L'élève voit les consignes en ouvrant l'exercice."
+});
+
 export default { es, en, pt, fr };
